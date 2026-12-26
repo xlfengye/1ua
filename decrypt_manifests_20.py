@@ -209,7 +209,7 @@ def git_write_obj(typ, data):
     return sha
 
 def sort_key_name(name):
-    return [(2, ord(c)) if c in "\\_" else (0, ord(c.lower())) for c in name]
+    return [(2, c) if c in "\\_" else (0, c.lower()) for c in name]
 
 def convert_worker(args):
     content, key_hex = args
