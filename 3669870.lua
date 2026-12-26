@@ -4,7 +4,7 @@ addtoken(3669870, "18274421760595271558")
 
 -- Main Depots
 addappid(3669871, 1, "47ad456f9070a97f6206e13818d3588f48e26d8d94675b45f481b32ae2fc0bd5")
-setManifestid(3669871, "6026649312724615675", 114661448158)
+setManifestid(3669871, "8749869483961404406")
 
 -- DLC's (no depot keys required)
 addappid(4403940) -- CONTROL Resonant Digital Deluxe Upgrade
