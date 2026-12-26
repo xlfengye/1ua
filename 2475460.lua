@@ -3,7 +3,7 @@ addappid(2475460, 1, "a85dbc105c8be7f07ef7c96738ccd582ce0232c5cedd89e0c44937d596
 
 -- Main Depots
 addappid(2475461, 1, "35d0fe1da8af85fe194219860e7c34c03d704ef29aecc959c8c1029a906fbbc7")
-setManifestid(2475461, "4330422862924120538", 3204989413)
+setManifestid(2475461, "4637219332479081252")
 
 -- DLC's (no depot keys required)
 addappid(2902230) -- SOS OPS! - GUNS N' OPS
