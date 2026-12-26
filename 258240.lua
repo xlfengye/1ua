@@ -1,2 +1,3 @@
 addappid(258240)
 addappid(258241, 0, "74bc71daa0eaaaef66e3f8e13a89a17fe193d5cc4dc9260846b2ceaaecb85d68")
+setManifestid(258241, "7526270802902935749")
