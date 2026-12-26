@@ -1,0 +1,329 @@
+name: Dump remaining categories
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  dump:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install requests
+        run: python -m pip install --disable-pip-version-check requests
+
+      - name: Build category list files
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python - <<'PY'
+          import os, re, io, json, zipfile, subprocess, time, threading
+          from concurrent.futures import ThreadPoolExecutor, as_completed
+          from urllib.parse import quote
+          import requests, urllib3
+
+          urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+
+          REPO = os.environ["GITHUB_REPOSITORY"]
+          RAW_BASE = "https://raw.githubusercontent.com"
+          UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36"
+
+          def log(msg):
+              print(msg, flush=True)
+
+          def api_headers():
+              return {
+                  "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
+                  "Accept": "application/vnd.github+json",
+                  "User-Agent": "classify",
+              }
+
+          def fetch_log_zip(run_id):
+              url = f"https://api.github.com/repos/{REPO}/actions/runs/{run_id}/logs"
+              r = requests.get(url, headers=api_headers(), timeout=180)
+              r.raise_for_status()
+              return zipfile.ZipFile(io.BytesIO(r.content))
+
+          def discover_branches():
+              proc = subprocess.run(
+                  ["git", "ls-remote", "--heads", f"https://github.com/{REPO}.git"],
+                  capture_output=True,
+                  text=True,
+                  timeout=300,
+              )
+              if proc.returncode != 0:
+                  log(f"ls-remote failed: {proc.stderr[:400]}")
+                  raise SystemExit(1)
+              out = []
+              for line in proc.stdout.splitlines():
+                  parts = line.split("\t", 1)
+                  if len(parts) == 2 and parts[1].startswith("refs/heads/"):
+                      name = parts[1][len("refs/heads/"):]
+                      if name.isdigit():
+                          out.append(name)
+              out.sort(key=int)
+              return out
+
+          def load_skip():
+              skip = set()
+              z = fetch_log_zip(51879633486)
+              for name in z.namelist():
+                  if not name.endswith(".txt"):
+                      continue
+                  data = z.read(name).decode("utf-8", "ignore")
+                  for m in re.finditer(r"\] (\d+): (?:updated|failed) ", data):
+                      skip.add(m.group(1))
+              obj = json.load(open("game_lists_cache.json", encoding="utf-8"))
+              for v in obj.get("data", {}).values():
+                  if isinstance(v, list):
+                      skip.update(str(x) for x in v if str(x).isdigit())
+              return skip
+
+          def load_run1_non_ok():
+              cats = {}
+              z = fetch_log_zip(51894327906)
+              for name in z.namelist():
+                  if not name.endswith(".txt"):
+                      continue
+                  data = z.read(name).decode("utf-8", "ignore")
+                  for line in data.splitlines():
+                      m = re.search(r"\bRES\s+(\d+)\s+([a-z_]+)(?:\s+.*)?$", line.strip())
+                      if m:
+                          cats[m.group(1)] = m.group(2)
+              return cats
+
+          def strip_lua_comment(line):
+              quote_char = None
+              i = 0
+              while i < len(line):
+                  ch = line[i]
+                  if quote_char:
+                      if ch == "\\":
+                          i += 2
+                          continue
+                      if ch == quote_char:
+                          quote_char = None
+                  else:
+                      if ch in ("'", '"'):
+                          quote_char = ch
+                      elif ch == "-" and i + 1 < len(line) and line[i + 1] == "-":
+                          return line[:i]
+                  i += 1
+              return line
+
+          def parse_lua(content):
+              manifest_map = {}
+              for raw in content.splitlines():
+                  line = strip_lua_comment(raw).strip()
+                  if not line:
+                      continue
+                  for m in re.finditer(
+                      r"setmanifestid\s*\(\s*(\d+)\s*,\s*[\"']?(\d+)[\"']?\s*(?:,\s*\d+\s*)?\)",
+                      line,
+                      re.IGNORECASE,
+                  ):
+                      manifest_map[m.group(1)] = m.group(2)
+              return manifest_map
+
+          def truthy(val):
+              if val is None:
+                  return False
+              if isinstance(val, bool):
+                  return val
+              return str(val).strip().lower() not in ("", "0", "false", "no", "none")
+
+          def shared_reason(depot_id, info, appid):
+              try:
+                  d_int = int(depot_id)
+              except ValueError:
+                  return "非数字 depot"
+              if 228980 <= d_int <= 229020:
+                  return "Steamworks 共享运行库"
+              if not isinstance(info, dict):
+                  return None
+              if truthy(info.get("sharedinstall")) or truthy(info.get("shared_install")):
+                  return "sharedinstall"
+              from_app = info.get("depotfromapp")
+              if from_app and str(from_app) != str(appid):
+                  return f"depotfromapp={from_app}"
+              config = info.get("config")
+              if isinstance(config, dict) and truthy(config.get("sharedinstall")):
+                  return "config.sharedinstall"
+              return None
+
+          def normalize_depots(obj):
+              if not isinstance(obj, dict):
+                  return {}
+              depots = obj.get("depot") or obj.get("depots")
+              return depots if isinstance(depots, dict) else {}
+
+          _tls = threading.local()
+
+          def get_session():
+              s = getattr(_tls, "s", None)
+              if s is None:
+                  s = requests.Session()
+                  s.verify = False
+                  s.headers["User-Agent"] = UA
+                  _tls.s = s
+              return s
+
+          def raw_get(branch, path):
+              url = f"{RAW_BASE}/{quote(REPO, safe='/')}/{quote(branch, safe='')}/{quote(path, safe='/')}"
+              last = None
+              for attempt in range(4):
+                  try:
+                      resp = get_session().get(url, timeout=20)
+                      if resp.status_code in (200, 404):
+                          return resp, None
+                      last = f"HTTP {resp.status_code}"
+                      if resp.status_code in (429, 500, 502, 503, 504):
+                          time.sleep(0.35 * (attempt + 1))
+                          continue
+                      return resp, last
+                  except Exception as exc:
+                      last = f"{type(exc).__name__}: {exc}"
+                      time.sleep(0.35 * (attempt + 1))
+              return None, last
+
+          def classify(branch):
+              resp, err = raw_get(branch, f"{branch}.lua")
+              if resp is None:
+                  return "read_error", f"lua:{err}"
+              if resp.status_code == 404:
+                  return "no_lua", "lua 404"
+              if resp.status_code != 200:
+                  return "read_error", f"lua HTTP {resp.status_code}"
+              manifest_map = parse_lua(resp.text)
+              if not manifest_map:
+                  return "no_setmanifestid", ""
+              valid = []
+              invalid = []
+              for depot_id, gid in manifest_map.items():
+                  if not gid or set(gid) == {"0"}:
+                      invalid.append(depot_id)
+                  else:
+                      valid.append((depot_id, gid))
+              if not valid:
+                  return "no_valid_gid", f"invalid={len(invalid)}"
+              if all(d.isdigit() and 228980 <= int(d) <= 229020 for d, _ in valid):
+                  cat = "only_shared_with_invalid_gid" if invalid else "only_shared"
+                  return cat, f"shared={len(valid)} invalid={len(invalid)}"
+              jresp, jerr = raw_get(branch, f"{branch}.json")
+              meta = {}
+              json_missing = False
+              if jresp is not None and jresp.status_code == 200:
+                  try:
+                      meta = normalize_depots(jresp.json())
+                  except Exception:
+                      meta = {}
+              else:
+                  json_missing = True
+              game = []
+              shared = []
+              for depot_id, gid in manifest_map.items():
+                  if not gid or set(gid) == {"0"}:
+                      continue
+                  reason = shared_reason(depot_id, meta.get(depot_id), branch)
+                  if reason:
+                      shared.append(depot_id)
+                  else:
+                      game.append(depot_id)
+              if game:
+                  if json_missing:
+                      return "ok_json_missing", ""
+                  return "ok", ""
+              if shared:
+                  if invalid:
+                      return "only_shared_with_invalid_gid", ""
+                  return "only_shared", ""
+              return "no_valid_gid", ""
+
+          def main():
+              branches = discover_branches()
+              skip = load_skip()
+              remaining = [b for b in branches if b not in skip]
+              cats = load_run1_non_ok()
+              log(f"branches={len(branches)} skip={len(skip)} remaining={len(remaining)} non_ok_all={len(cats)}")
+
+              retry_ids = [b for b in remaining if cats.get(b) == "read_error"]
+              log(f"retrying read_error={len(retry_ids)}")
+              def work(b):
+                  cat, _ = classify(b)
+                  return b, cat
+              with ThreadPoolExecutor(max_workers=32) as pool:
+                  futs = [pool.submit(work, b) for b in retry_ids]
+                  for fut in as_completed(futs):
+                      b, cat = fut.result()
+                      cats[b] = cat
+
+              groups = {}
+              for b in remaining:
+                  cat = cats.get(b, "ok")
+                  groups.setdefault(cat, []).append(b)
+
+              expected = {
+                  "ok": 38693,
+                  "no_setmanifestid": 14715,
+                  "only_shared": 1179,
+                  "ok_json_missing": 285,
+                  "no_lua": 4,
+                  "read_error": 7,
+              }
+              for k in sorted(groups):
+                  log(f"count {k}={len(groups[k])}")
+
+              outdir = "classification_results"
+              os.makedirs(outdir, exist_ok=True)
+              files = {
+                  "没有lua.txt": groups.get("no_lua", []),
+                  "没有setmanifestid.txt": groups.get("no_setmanifestid", []),
+                  "只有共享仓库.txt": groups.get("only_shared", []) + groups.get("only_shared_with_invalid_gid", []),
+                  "缺少json元数据.txt": groups.get("ok_json_missing", []),
+                  "读取失败.txt": groups.get("read_error", []),
+                  "已对齐.txt": groups.get("ok", []),
+              }
+              for fname, items in files.items():
+                  items = sorted(items, key=int)
+                  with open(os.path.join(outdir, fname), "w", encoding="utf-8", newline="\n") as f:
+                      f.write("\n".join(items))
+                      if items:
+                          f.write("\n")
+                  log(f"wrote {fname}: {len(items)}")
+              with open(os.path.join(outdir, "汇总.txt"), "w", encoding="utf-8", newline="\n") as f:
+                  for k in sorted(groups):
+                      f.write(f"{k}\t{len(groups[k])}\n")
+              unmapped = set(groups) - set(expected)
+              if unmapped:
+                  log(f"unexpected categories: {sorted(unmapped)}")
+              if len(remaining) != sum(expected.values()):
+                  log(f"WARN remaining={len(remaining)} expected_sum={sum(expected.values())}")
+
+          if __name__ == "__main__":
+              main()
+          PY
+
+      - name: Commit category files
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add classification_results
+          if git diff --cached --quiet; then
+            echo "no changes"
+          else
+            git commit -m "Add remaining branch classification lists"
+            git push
+          fi
