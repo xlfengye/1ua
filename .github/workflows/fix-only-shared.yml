@@ -42,7 +42,10 @@ jobs:
         run: |
           cat > /tmp/git-askpass.sh <<'EOF'
           #!/bin/sh
-          echo "x-access-token:${GITHUB_TOKEN}"
+          case "$1" in
+            *Username*) echo "x-access-token" ;;
+            *) echo "$GITHUB_TOKEN" ;;
+          esac
           EOF
           chmod +x /tmp/git-askpass.sh
 
