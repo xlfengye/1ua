@@ -217,7 +217,7 @@ jobs:
           print(f"FIX_DONE updated={len(ok)} failed={len(failed)}", flush=True)
           if failed:
               sys.exit(1)
-            PY
+          PY
           else
             echo "NO_AFFECTED_TO_FIX"
           fi
