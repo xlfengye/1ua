@@ -2,7 +2,7 @@ addappid(4651080)
 
 -- Main Depots
 addappid(4651081, 1, "71da03a795f95babb5ca90a410abc3520980ef3c6570b0823febe0ca7222dd58") -- (windows)
-setManifestid(4651081, "484407684701937462", 1899358496)
+setManifestid(4651081, "4065686962467626742")
 
 -- DLC's (with depot keys)
 -- CelSector Demo (AppID: 4826780)
