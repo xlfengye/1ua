@@ -799,7 +799,8 @@ def run_git(mirror: str, args: list[str], env: dict | None = None, timeout: int 
     cmd = ["git", f"--git-dir={mirror}"] + args
     proc = subprocess.run(cmd, capture_output=True, env=env, timeout=timeout)
     if proc.returncode != 0:
-        raise RuntimeError(proc.stderr.decode("utf-8", "replace")[:500])
+        detail = proc.stderr.decode("utf-8", "replace").strip()[:400]
+        raise RuntimeError(f"git {' '.join(args[:3])} 失败: {detail}")
     return proc
 
 
@@ -838,6 +839,8 @@ def git_commit_branch(
     env.setdefault("GIT_COMMITTER_EMAIL", env["GIT_AUTHOR_EMAIL"])
     idx = Path(tempfile.gettempdir()) / f"1ua-idx-{branch}-{uuid.uuid4().hex}"
     env["GIT_INDEX_FILE"] = str(idx)
+    wt_dir = Path(tempfile.mkdtemp(prefix=f"1ua-wt-{branch}-"))
+    env["GIT_WORK_TREE"] = str(wt_dir)
     try:
         run_git(mirror, ["read-tree", f"refs/heads/{branch}"], env=env)
         for path, data in additions.items():
@@ -856,6 +859,7 @@ def git_commit_branch(
                 p.unlink()
             except FileNotFoundError:
                 pass
+        shutil.rmtree(wt_dir, ignore_errors=True)
 
 
 def git_push_branches(mirror: str, branches: list[str]) -> list[tuple[str, str]]:
