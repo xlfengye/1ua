@@ -1,0 +1,206 @@
+name: Fill missing manifests
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  fix:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install deps
+        run: python -m pip install --disable-pip-version-check requests steam protobuf vdf
+
+      - name: Prepare git askpass
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cat > /tmp/git-askpass.sh <<'EOF'
+          #!/bin/sh
+          case "$1" in
+            *Username*) echo "x-access-token" ;;
+            *) echo "$GITHUB_TOKEN" ;;
+          esac
+          EOF
+          chmod +x /tmp/git-askpass.sh
+
+      - name: Prepare git mirror
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GIT_ASKPASS: /tmp/git-askpass.sh
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          git clone --bare --filter=blob:none --no-tags --quiet "https://github.com/${GITHUB_REPOSITORY}.git" .mirror.git
+
+      - name: Fill 7 branches
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GIT_MIRROR_DIR: .mirror.git
+          GIT_ASKPASS: /tmp/git-askpass.sh
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          python - <<'PY'
+          import os, re, sys, json, time, threading, requests
+          from concurrent.futures import ThreadPoolExecutor, as_completed
+          import sync_1ua_manifests as s1
+
+          REPO = os.environ.get("GITHUB_REPOSITORY", "xlfengye/1ua")
+          TOKEN = os.environ.get("GITHUB_TOKEN", "")
+          MIRROR = os.environ.get("GIT_MIRROR_DIR", "")
+          APPIDS = ["2196370","251770","836870","37100","394450","2080660","1247860"]
+          gh = s1.GitHubClient(REPO, TOKEN)
+          main_keys = s1.load_depot_keys_from_main(gh)
+          print("START_FILL total=" + str(len(APPIDS)) + " main_keys=" + str(len(main_keys)), flush=True)
+
+          def raw_lua(branch):
+              for attempt in range(3):
+                  try:
+                      r = requests.get(f"https://raw.githubusercontent.com/{REPO}/{branch}/{branch}.lua", timeout=15, verify=False)
+                      if r.status_code == 200:
+                          return r.text
+                  except Exception:
+                      pass
+                  time.sleep(1)
+              try:
+                  r = requests.get(f"https://cdn.jsdelivr.net/gh/{REPO}@{branch}/{branch}.lua", timeout=15, verify=False)
+                  if r.status_code == 200:
+                      return r.text
+              except Exception:
+                  pass
+              return None
+
+          def fast_download(depot, gid, keys):
+              last_err = ""
+              session = s1.create_steam_session()
+              session.headers.update({"User-Agent": s1.USER_AGENT})
+              try:
+                  for attempt in range(2):
+                      for src_name, code in s1.iter_manifest_codes(gid, depot):
+                          for template in s1.CONTENT_SERVER_TEMPLATES[:3]:
+                              url = template.format(depot_id=depot, gid=gid, code=code)
+                              try:
+                                  resp = session.get(url, timeout=30)
+                              except Exception as exc:
+                                  last_err = f"{src_name}: {type(exc).__name__}"
+                                  continue
+                              if resp.status_code in (401, 403):
+                                  last_err = f"{src_name}: HTTP {resp.status_code}"
+                                  break
+                              if resp.status_code != 200:
+                                  last_err = f"{src_name}: HTTP {resp.status_code}"
+                                  continue
+                              try:
+                                  out, _ = s1.process_manifest_content(resp.content, depot, keys)
+                                  return out, ""
+                              except Exception as exc:
+                                  if "缺少 depot" in str(exc):
+                                      try:
+                                          s1.DepotManifest(resp.content)
+                                          return resp.content, ""
+                                      except Exception as exc2:
+                                          last_err = f"raw parse: {type(exc2).__name__}: {exc2}"
+                                          continue
+                                  last_err = f"process: {type(exc).__name__}: {exc}"
+                                  continue
+                      if attempt == 0:
+                          session.close()
+                          session = s1.create_steam_session()
+                          session.headers.update({"User-Agent": s1.USER_AGENT})
+              finally:
+                  session.close()
+              return None, last_err
+
+          plans = []
+          jobs = {}
+          for b in APPIDS:
+              lua = raw_lua(b)
+              if not lua:
+                  plans.append({"branch": b, "error": "FAILED read lua"})
+                  print(b + " FAILED read lua", flush=True)
+                  continue
+              parsed = s1.parse_lua(lua)
+              sets = parsed.get("manifests", {})
+              existing = s1.git_list_manifest_files(MIRROR, b)
+              expected = [f"{d}_{g}.manifest" for d, g in sets.items() if str(d).isdigit() and str(g).isdigit() and set(str(g)) != {"0"}]
+              missing = [f for f in expected if f not in existing]
+              keys = dict(main_keys)
+              keys.update(parsed.get("keys", {}))
+              plan = {"branch": b, "missing": missing, "keys": keys, "sets": sets}
+              plans.append(plan)
+              print(f"{b} sets={len(sets)} existing={len(existing)} missing={len(missing)} {','.join(missing[:5])}", flush=True)
+              for fname in missing:
+                  depot, gid = fname[:-len(".manifest")].split("_", 1)
+                  jobs.setdefault((depot, gid), {}).update(keys)
+
+          manifest_data = {}
+          print("DOWNLOAD unique_jobs=" + str(len(jobs)), flush=True)
+          with ThreadPoolExecutor(max_workers=16) as ex:
+              futs = {}
+              for (depot, gid), keys in jobs.items():
+                  futs[ex.submit(fast_download, depot, gid, keys)] = (depot, gid)
+              for f in as_completed(futs):
+                  depot, gid = futs[f]
+                  try:
+                      data, err = f.result()
+                  except Exception as exc:
+                      data, err = None, f"{type(exc).__name__}: {exc}"
+                  if data:
+                      manifest_data[(depot, gid)] = data
+                      print(f"GOT {depot}_{gid}.manifest bytes={len(data)}", flush=True)
+                  else:
+                      print(f"MISS {depot}_{gid}.manifest err={err[:200]}", flush=True)
+
+          stats = {"total": len(APPIDS), "updated": 0, "failed": 0, "manifests_added": 0}
+          ok_branches = []
+          for plan in plans:
+              b = plan["branch"]
+              if "error" in plan:
+                  stats["failed"] += 1
+                  continue
+              missing = plan["missing"]
+              if not missing:
+                  print(b + " ALREADY_COMPLETE", flush=True)
+                  continue
+              additions = {}
+              missing_bad = []
+              for fname in missing:
+                  depot, gid = fname[:-len(".manifest")].split("_", 1)
+                  data = manifest_data.get((depot, gid))
+                  if not data:
+                      missing_bad.append(fname)
+                  else:
+                      additions[fname] = data
+              if missing_bad:
+                  print(b + " FAILED missing manifests: " + ",".join(missing_bad), flush=True)
+                  stats["failed"] += 1
+                  continue
+              try:
+                  s1.git_commit_branch(MIRROR, b, additions, [], f"Fill missing manifests for {b}")
+                  ok_branches.append(b)
+                  stats["updated"] += 1
+                  stats["manifests_added"] += len(additions)
+                  print(b + f" UPDATED manifests_added={len(additions)}", flush=True)
+              except Exception as exc:
+                  stats["failed"] += 1
+                  print(b + f" FAILED commit {type(exc).__name__}: {exc}", flush=True)
+
+          print("FINAL " + " ".join(f"{k}={v}" for k, v in stats.items()), flush=True)
+          if ok_branches:
+              errs = s1.git_push_branches(MIRROR, ok_branches)
+              print("PUSH_ERRORS", errs, flush=True)
+          if stats["failed"]:
+              sys.exit(1)
+          PY
