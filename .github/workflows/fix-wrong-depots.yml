@@ -61,7 +61,7 @@ jobs:
           TOKEN = os.environ.get("GITHUB_TOKEN", "")
           MIRROR = os.environ.get("GIT_MIRROR_DIR", "")
           UPSTREAM = "HW688/Steam-Inventory"
-          APPIDS = ["332780","366890","581430","595340","248670","496500","1901380","314700","770440","847880","538660","448250","354750","945700","473580","568650","2564050"]
+          APPIDS = ["332780","366890","581430","595340","248670","496500","1901380","770440","847880","448250","354750","945700","473580","2564050"]
           gh = s1.GitHubClient(REPO, TOKEN)
           main_keys = s1.load_depot_keys_from_main(gh)
           api_lock = threading.Lock()
@@ -265,7 +265,7 @@ jobs:
 
           def fast_download(depot, gid, keys):
               last_err = ""
-              session = requests.Session()
+              session = s1.create_steam_session()
               session.headers.update({"User-Agent": s1.USER_AGENT})
               try:
                   for attempt in range(2):
@@ -291,7 +291,7 @@ jobs:
                                   continue
                       if attempt == 0:
                           session.close()
-                          session = requests.Session()
+                          session = s1.create_steam_session()
                           session.headers.update({"User-Agent": s1.USER_AGENT})
               finally:
                   session.close()
