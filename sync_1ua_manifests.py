@@ -108,8 +108,6 @@ MANIFEST_CODE_SOURCES = [
     ("manifestdex", "https://manifest.manifestdex.com/{gid}", "ManifestDeX/1.0"),
     ("wudrm", "http://gmrc.wudrm.com/manifest/{gid}", None),
     ("20770407", "https://20770407.xyz/manifest/{depot_id}/{gid}", None),
-    ("opensteamtool", "https://manifest.opensteamtool.com/{gid}", None),
-    ("steamrun", "https://manifest.steam.run/api/manifest/{gid}", None),
 ]
 
 CODE_SOURCE_COOLDOWN = 60.0
@@ -655,26 +653,29 @@ def create_steam_session() -> requests.Session:
 
 
 def iter_manifest_codes(gid: str, depot_id: str | None = None):
-    """依次产出每个可用取码源的 (源名, code)。
+    """按优先级产出各取码源的 (源名, code)。
 
-    某个源返回了数字 code 但被 Steam CDN 判 401 时，只跳过这个 code、继续尝试
-    下一个取码源；不要因为一次 401 就把整个源全局冷却，避免误伤其他 gid。
+    冷却中的源只排到后面，不直接跳过：高并发下偶发超时不能把全部取码源
+    误判为不可用；某个源返回的 code 被 CDN 判 401 时，继续尝试下一个源。
     """
     now = time.monotonic()
-    with _CODE_SOURCE_LOCK:
-        for name in [n for n, until in _CODE_SOURCE_DEAD_UNTIL.items() if until <= now]:
-            _CODE_SOURCE_DEAD_UNTIL.pop(name, None)
-    seen_codes: set[str] = set()
+    sources = []
     for name, tpl, source_ua in MANIFEST_CODE_SOURCES:
         if name == "20770407" and not depot_id:
             continue
-        with _CODE_SOURCE_LOCK:
-            if _CODE_SOURCE_DEAD_UNTIL.get(name, 0.0) > time.monotonic():
-                continue
+        sources.append((name, tpl, source_ua))
+    # 稳定排序：未冷却的源优先，冷却中的源仍然兜底可用。
+    sources.sort(
+        key=lambda item: 0
+        if _CODE_SOURCE_DEAD_UNTIL.get(item[0], 0.0) <= now
+        else 1
+    )
+    seen_codes: set[str] = set()
+    for name, tpl, source_ua in sources:
         url = tpl.format(gid=gid, depot_id=depot_id or 0)
         headers = {"User-Agent": source_ua or USER_AGENT}
         try:
-            resp = requests.get(url, timeout=15, verify=False, headers=headers)
+            resp = requests.get(url, timeout=12, verify=False, headers=headers)
             if resp.status_code == 200:
                 code = resp.text.strip()
                 if code and code.isdigit():
