@@ -1094,6 +1094,11 @@ def select_branches(limit: int) -> list[str]:
             if token and token not in seen:
                 seen.add(token)
                 ordered.append(token)
+        if FULL_SWEEP:
+            shard_total = max(1, int(os.environ.get("SHARD_TOTAL", "1") or "1"))
+            shard_index = int(os.environ.get("SHARD_INDEX", "0") or "0") % shard_total
+            if shard_total > 1:
+                ordered = [b for i, b in enumerate(ordered) if i % shard_total == shard_index]
         return ordered[:limit] if limit > 0 else ordered
 
     all_branches = discover_numeric_branches()
