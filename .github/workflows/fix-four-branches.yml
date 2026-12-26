@@ -1,0 +1,261 @@
+name: Fix four no-lua branches (align gids + add manifests)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  fix:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install deps
+        run: python -m pip install --disable-pip-version-check requests steam protobuf vdf
+
+      - name: Prepare git askpass
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cat > /tmp/git-askpass.sh <<'EOF'
+          #!/bin/sh
+          case "$1" in
+            *Username*) echo "x-access-token" ;;
+            *) echo "$GITHUB_TOKEN" ;;
+          esac
+          EOF
+          chmod +x /tmp/git-askpass.sh
+
+      - name: Prepare git mirror
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GIT_ASKPASS: /tmp/git-askpass.sh
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          git clone --bare --filter=blob:none --no-tags --quiet "https://github.com/${GITHUB_REPOSITORY}.git" .mirror.git
+
+      - name: Fix four branches
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GIT_MIRROR_DIR: .mirror.git
+          GIT_ASKPASS: /tmp/git-askpass.sh
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          python - <<'PY'
+          import os
+          import re
+          import sys
+          import json
+          import time
+          import threading
+          import requests
+          from concurrent.futures import ThreadPoolExecutor, as_completed
+
+          import sync_1ua_manifests as s1
+
+          REPO = os.environ.get("GITHUB_REPOSITORY", "xlfengye/1ua")
+          TOKEN = os.environ.get("GITHUB_TOKEN", "")
+          MIRROR = os.environ.get("GIT_MIRROR_DIR", "")
+          APPIDS = ["1095860", "1095870", "1096130", "1096510"]
+
+          if not TOKEN or not MIRROR or not os.path.exists(MIRROR):
+              print("[FATAL] missing token or mirror")
+              sys.exit(2)
+
+          gh = s1.GitHubClient(REPO, TOKEN)
+          main_keys = s1.load_depot_keys_from_main(gh)
+          print(f"branches={APPIDS} main_keys={len(main_keys)}")
+
+          api_lock = threading.Lock()
+          api_cache = {}
+
+          def get_depots(appid):
+              key = str(appid)
+              with api_lock:
+                  if key in api_cache:
+                      return api_cache[key]
+              depots = s1.fetch_api_depot_metadata(key) or {}
+              with api_lock:
+                  api_cache[key] = depots
+              return depots
+
+          def resolve_latest_map(appid):
+              depots = get_depots(appid)
+              latest = {}
+              for depot_id, info in depots.items():
+                  depot = str(depot_id)
+                  if not depot.isdigit() or not isinstance(info, dict):
+                      continue
+                  gid = s1._gid_from_depot_info(info)
+                  if gid:
+                      latest[depot] = str(gid)
+                      continue
+                  from_app = info.get("depotfromapp")
+                  if from_app:
+                      owner = get_depots(str(from_app))
+                      oinfo = owner.get(depot) or owner.get(depot_id)
+                      gid = s1._gid_from_depot_info(oinfo) if isinstance(oinfo, dict) else None
+                      if gid:
+                          latest[depot] = str(gid)
+              return latest
+
+          def read_text_file(branch, filename):
+              for attempt in range(3):
+                  try:
+                      resp = gh.raw_get(branch, filename)
+                      if resp.status_code == 200:
+                          return resp.text
+                  except Exception:
+                      pass
+                  time.sleep(1 + attempt)
+              try:
+                  resp = requests.get(f"https://cdn.jsdelivr.net/gh/{REPO}@{branch}/{filename}", timeout=20, verify=False)
+                  if resp.status_code == 200:
+                      return resp.text
+              except Exception:
+                  pass
+              return None
+
+          def update_lua_gids(content, latest):
+              parsed = s1.parse_lua(content)
+              existing = parsed["manifests"]
+              add_depots = set()
+              for line in content.split("\n"):
+                  typ, depot = s1._lua_command(line)
+                  if typ == "add" and depot:
+                      add_depots.add(depot)
+              target = {}
+              for depot, gid in existing.items():
+                  if str(depot).isdigit() and str(gid).isdigit() and set(str(gid)) != {"0"}:
+                      target[str(depot)] = str(gid)
+              for depot, gid in latest.items():
+                  if depot in existing or depot in add_depots:
+                      if str(depot).isdigit() and str(gid).isdigit() and set(str(gid)) != {"0"}:
+                          target[str(depot)] = str(gid)
+
+              output = []
+              emitted = set()
+              changes = []
+              for line in content.split("\n"):
+                  typ, depot = s1._lua_command(line)
+                  if typ == "set" and depot in target:
+                      if depot in emitted:
+                          continue
+                      pat = re.compile(r"(setmanifestid\s*\(\s*" + re.escape(depot) + r"\s*,\s*[\"']?)(\d+)([\"']?)", re.IGNORECASE)
+                      m = pat.search(line)
+                      if m:
+                          new_line = line[: m.start(2)] + target[depot] + line[m.end(2) :]
+                      else:
+                          new_line = f'setManifestid({depot}, "{target[depot]}")'
+                      if new_line != line:
+                          changes.append((depot, existing.get(depot), target[depot]))
+                      output.append(new_line)
+                      emitted.add(depot)
+                      continue
+                  output.append(line)
+                  if typ == "add" and depot in target and depot not in existing and depot not in emitted:
+                      indent = line[: len(line) - len(line.lstrip())]
+                      output.append(f'{indent}setManifestid({depot}, "{target[depot]}")')
+                      emitted.add(depot)
+                      changes.append((depot, None, target[depot]))
+              new_content = "\n".join(output)
+              new_map = s1.parse_lua(new_content)["manifests"]
+              return new_content, new_map, changes
+
+          def download_manifest_any(depot, gid, keys):
+              data, src = s1.download_manifest(depot, gid, keys)
+              if data:
+                  return data, src
+              session = s1.create_steam_session()
+              try:
+                  for source_name, code in s1.iter_manifest_codes(gid, depot):
+                      for template in s1.CONTENT_SERVER_TEMPLATES:
+                          url = template.format(depot_id=depot, gid=gid, code=code)
+                          try:
+                              resp = session.get(url, timeout=30)
+                              if resp.status_code == 200 and len(resp.content) > 10:
+                                  s1.DepotManifest(resp.content)
+                                  return resp.content, f"CDN-raw({source_name})"
+                          except Exception:
+                              continue
+              finally:
+                  session.close()
+              return None, src
+
+          results = []
+          to_push = []
+          for branch in APPIDS:
+              try:
+                  lua_text = read_text_file(branch, f"{branch}.lua")
+                  if lua_text is None:
+                      results.append({"branch": branch, "status": "failed", "error": "lua read failed"})
+                      continue
+                  parsed = s1.parse_lua(lua_text)
+                  latest = resolve_latest_map(branch)
+                  new_lua, new_map, lua_changes = update_lua_gids(lua_text, latest)
+                  existing_files = s1.git_list_manifest_files(MIRROR, branch)
+                  expected = {f"{d}_{g}.manifest" for d, g in new_map.items() if str(d).isdigit() and str(g).isdigit() and set(str(g)) != {"0"}}
+                  missing = sorted(expected - existing_files)
+                  stale = sorted(existing_files - expected)
+                  keys = dict(main_keys)
+                  keys.update(parsed.get("keys", {}))
+                  additions = {}
+                  lua_changed = new_lua != lua_text
+                  if lua_changed:
+                      additions[f"{branch}.lua"] = new_lua.encode("utf-8")
+                  failures = []
+                  with ThreadPoolExecutor(max_workers=4) as pool:
+                      futs = {}
+                      for fname in missing:
+                          depot, gid = fname[: -len(".manifest")].split("_", 1)
+                          futs[pool.submit(download_manifest_any, depot, gid, keys)] = (depot, fname)
+                      for fut in as_completed(futs):
+                          depot, fname = futs[fut]
+                          try:
+                              data, src = fut.result()
+                          except Exception as exc:
+                              data, src = None, f"{type(exc).__name__}: {exc}"
+                          if not data:
+                              failures.append((fname, src))
+                          else:
+                              additions[fname] = data
+                  if failures:
+                      results.append({"branch": branch, "status": "failed", "error": "manifest download failed: " + "; ".join(f"{f}:{s[:120]}" for f, s in failures)})
+                      continue
+                  if additions or stale:
+                      s1.git_commit_branch(MIRROR, branch, additions, stale, f"Fix four Lua branches: align gids and add manifests ({branch})")
+                      to_push.append(branch)
+                      results.append({"branch": branch, "status": "updated", "lua_changed": lua_changed, "lua_changes": lua_changes, "expected": len(expected), "missing": len(missing), "manifest_added": len(missing), "deleted": len(stale)})
+                      print(f"{branch}: UPDATED lua_changed={lua_changed} lua_changes={lua_changes} expected={len(expected)} manifests_added={len(missing)} deleted={len(stale)}")
+                  else:
+                      results.append({"branch": branch, "status": "unchanged", "lua_changed": False, "expected": len(expected), "missing": 0, "manifest_added": 0, "deleted": 0})
+                      print(f"{branch}: UNCHANGED lua_changed=False expected={len(expected)}")
+              except Exception as exc:
+                  results.append({"branch": branch, "status": "failed", "error": f"{type(exc).__name__}: {exc}"})
+                  print(f"{branch}: FAILED {type(exc).__name__}: {exc}")
+
+          push_failed = 0
+          if to_push:
+              errs = s1.git_push_branches(MIRROR, to_push)
+              push_failed = len(errs)
+              for b, err in errs:
+                  print(f"[push-fail] {b}: {err}")
+
+          failed = len([r for r in results if r["status"] == "failed"])
+          updated = len([r for r in results if r["status"] == "updated"])
+          total_manifests = sum(r.get("manifest_added", 0) for r in results)
+          total_lua = len([r for r in results if r.get("lua_changed")])
+          print(f"FINAL total={len(APPIDS)} updated={updated} unchanged={len(APPIDS)-updated-failed} failed={failed} lua_changed={total_lua} manifests_added={total_manifests} push_failed={push_failed}")
+          sys.exit(1 if (failed or push_failed) else 0)
+          PY
