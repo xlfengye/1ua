@@ -346,6 +346,10 @@ def main():
              "tail_err": 0, "full_fail": 0, "convert_fail": 0, "push_fail": 0, "commit_fail": 0}
 
     pool = ProcessPoolExecutor(max_workers=CONVERT_WORKERS)
+    existing_cache = {}   # old blob sha -> (None if unchanged | new blob sha)
+    missing_cache = {}    # (depot, gid) -> (None if failed | new blob sha)
+    stats["cache_existing_hits"] = 0
+    stats["cache_missing_hits"] = 0
     chunk_no = 0
     for ci in range(0, len(branches), BRANCH_CHUNK):
         chunk = branches[ci:ci + BRANCH_CHUNK]
@@ -357,6 +361,7 @@ def main():
         plans = {}
         existing_tasks = []
         missing_tasks = []
+        additions = {}
         for b in chunk:
             lua = lua_map.get(b)
             if not lua:
@@ -373,6 +378,8 @@ def main():
                 mm = MAN_RE.match(name)
                 if mm:
                     existing_man[name] = (mode, sha)
+            adds = {}
+            additions[b] = adds
             cands = []
             for name, (mode, sha) in existing_man.items():
                 depot = name.split("_", 1)[0]
@@ -381,7 +388,13 @@ def main():
                     stats["skip_nokey"] += 1
                     continue
                 cands.append((name, depot, key, mode, sha))
-                existing_tasks.append((b, name, depot, key, mode, sha, sha))
+                if sha in existing_cache:
+                    ns = existing_cache[sha]
+                    if ns:
+                        adds[name] = ns
+                    stats["cache_existing_hits"] += 1
+                else:
+                    existing_tasks.append((b, name, depot, key, mode, sha, sha))
             miss = []
             for depot, gid in sets.items():
                 name = f"{depot}_{gid}.manifest"
@@ -392,19 +405,25 @@ def main():
                 if name in existing_man:
                     continue
                 miss.append((name, depot, key, gid))
-                missing_tasks.append((b, name, depot, key, gid))
+                mk = (depot, gid)
+                if mk in missing_cache:
+                    ns = missing_cache[mk]
+                    if ns:
+                        adds[name] = ns
+                    stats["cache_missing_hits"] += 1
+                else:
+                    missing_tasks.append((b, name, depot, key, gid))
             plans[b] = {"existing": cands, "missing": miss, "parent": refs[b], "entries": entries, "tsha": tree_sha_by_branch.get(b)}
             stats["branches"] += 1
             stats["files_existing"] += len(cands)
-        additions = {b: {} for b in plans}
-        # 2) tail check existing
+        # 2) tail check existing (only blobs not yet seen in this shard)
         need_full = []
-        tail_results = {}
         if existing_tasks:
             with ThreadPoolExecutor(max_workers=min(FETCH_THREADS, len(existing_tasks))) as ex:
                 for res in ex.map(inspect_worker, existing_tasks):
                     b, name, depot, key, mode, sha, cls, data, err = res
                     if cls == "ok":
+                        existing_cache[sha] = None
                         stats["already_ok"] += 1
                     elif cls == "missing":
                         stats["tail_err"] += 1
@@ -434,24 +453,39 @@ def main():
                     log(f"CONVERT_FAIL {b} {name} {err}")
                     continue
                 if outdata is None:
+                    existing_cache[sha] = None
                     stats["already_ok"] += 1
                     continue
                 newsha = git_write_obj("blob", outdata)
                 additions[b][name] = newsha
+                existing_cache[sha] = newsha
                 stats["converted"] += 1
-        # 5) download missing
+        # 5) download missing (dedupe by depot,gid across the whole shard)
         if missing_tasks:
-            with ThreadPoolExecutor(max_workers=min(8, len(missing_tasks))) as ex:
-                for res in ex.map(missing_worker, missing_tasks):
-                    b, name, depot, key, gid, data, src = res
+            unique = {}
+            for b, name, depot, key, gid in missing_tasks:
+                mk = (depot, gid)
+                if mk not in unique:
+                    unique[mk] = (b, name, depot, key, gid, [])
+                unique[mk][5].append((b, name))
+            uniq_list = list(unique.values())
+            with ThreadPoolExecutor(max_workers=min(12, len(uniq_list))) as ex:
+                for (b, name, depot, key, gid, targets), res in zip(uniq_list, ex.map(
+                        missing_worker, [(x[0], x[1], x[2], x[3], x[4]) for x in uniq_list])):
+                    rb, rname, rdepot, rkey, rgid, data, src = res
+                    mk = (rdepot, rgid)
                     if not data:
-                        stats["missing_fail"] += 1
-                        log(f"MISSING_FAIL {b} {name} {str(src)[:160]}")
+                        missing_cache[mk] = None
+                        stats["missing_fail"] += len(targets)
+                        log(f"MISSING_FAIL {rdepot}_{rgid} {str(src)[:160]}")
                         continue
                     newsha = git_write_obj("blob", data)
-                    additions[b][name] = newsha
-                    stats["missing_added"] += 1
-                    log(f"MISSING_ADDED {b} {name} bytes={len(data)} src={src}")
+                    missing_cache[mk] = newsha
+                    for tb, tname in targets:
+                        if tb in additions:
+                            additions[tb][tname] = newsha
+                    stats["missing_added"] += len(targets)
+                    log(f"MISSING_ADDED {rdepot}_{rgid} bytes={len(data)} branches={len(targets)} src={src}")
         # 6) build commits
         commits_to_push = []
         ref_updates = []
