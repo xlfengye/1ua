@@ -55,7 +55,7 @@ jobs:
           python-version: "3.12"
 
       - name: Install deps
-        run: python -m pip install --disable-pip-version-check requests steam protobuf vdf
+        run: python -m pip install --disable-pip-version-check requests steam protobuf==3.20.3 vdf
 
       - name: Fetch extra keys
         run: |
@@ -93,3 +93,4 @@ jobs:
           DRY_RUN: ${{ github.event.inputs.dry_run }}
         run: |
           python decrypt_manifests_20.py
+
