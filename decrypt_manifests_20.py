@@ -312,7 +312,7 @@ def main():
             refs[b] = sha
     all_branches = sorted([b for b in refs if b not in skip], key=lambda x: (int(x), x))
     if ONLY_BRANCH:
-        branches = [ONLY_BRANCH] if ONLY_BRANCH in refs and ONLY_BRANCH not in skip else []
+        branches = [x.strip() for x in ONLY_BRANCH.split(",") if x.strip() in refs and x.strip() not in skip]
     else:
         branches = all_branches[SHARD::SHARD_TOTAL]
         if MAX_BRANCHES > 0:
@@ -449,6 +449,17 @@ def main():
             for item, (ok, outdata, err) in zip(full_items, results):
                 b, name, depot, key, mode, sha, data = item
                 if not ok:
+                    # 原始 blob 损坏/不完整时，回退到 CDN 重新获取并规范化
+                    mm = MAN_RE.match(name)
+                    gid = mm.group(2) if mm else ""
+                    fb = missing_worker((b, name, depot, key, gid)) if gid else None
+                    if fb and fb[5]:
+                        newsha = git_write_obj("blob", fb[5])
+                        additions[b][name] = newsha
+                        existing_cache[sha] = newsha
+                        stats["converted"] += 1
+                        log(f"CONVERT_FALLBACK_CDN {b} {name} bytes={len(fb[5])} orig_err={err}")
+                        continue
                     stats["convert_fail"] += 1
                     log(f"CONVERT_FAIL {b} {name} {err}")
                     continue
