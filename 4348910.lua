@@ -3,7 +3,7 @@ addappid(4348910, 1, "71c85102ab69ddbd68700653b9e01f46b28add2ff2c0b8c9c5e3a14197
 
 -- Main Depots
 addappid(4348911, 1, "8934603194417be0334971b7fd90c22ad6904182e8425eeb55487399d48fcc08")
-setManifestid(4348911, "1192219238240115953", 1088946382)
+setManifestid(4348911, "6322739327697033006")
 
 -- DLC's (with depot keys)
 -- Probably Stolen Soundtrack (AppID: 5113870)
