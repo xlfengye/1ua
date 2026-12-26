@@ -3,7 +3,7 @@ addappid(3219030, 1, "7e0fc32932b6814f023ddfe6206af9dd2268263fbd005f3776d4d5b98e
 
 -- Main Depots
 addappid(3219031, 1, "101a237e499eb9baa44d899caf51701c5e329e293bf9d479956d5c85094afbf5")
-setManifestid(3219031, "2304337252503158361", 45705905157)
+setManifestid(3219031, "7097755050439022377")
 
 -- DLC's (no depot keys required)
 addappid(4515760) -- Planet Zoo 2: Deluxe Upgrade Pack
