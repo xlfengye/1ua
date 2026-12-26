@@ -1,0 +1,288 @@
+name: Fix wrong depot Lua branches
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  fix:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install deps
+        run: python -m pip install --disable-pip-version-check requests steam protobuf vdf
+
+      - name: Prepare git askpass
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cat > /tmp/git-askpass.sh <<'EOF'
+          #!/bin/sh
+          case "$1" in
+            *Username*) echo "x-access-token" ;;
+            *) echo "$GITHUB_TOKEN" ;;
+          esac
+          EOF
+          chmod +x /tmp/git-askpass.sh
+
+      - name: Prepare git mirror
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GIT_ASKPASS: /tmp/git-askpass.sh
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          git clone --bare --filter=blob:none --no-tags --quiet "https://github.com/${GITHUB_REPOSITORY}.git" .mirror.git
+
+      - name: Fix 17 branches
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GIT_MIRROR_DIR: .mirror.git
+          GIT_ASKPASS: /tmp/git-askpass.sh
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          python - <<'PY'
+          import os, re, sys, json, time, threading, requests
+          import sync_1ua_manifests as s1
+
+          REPO = os.environ.get("GITHUB_REPOSITORY", "xlfengye/1ua")
+          TOKEN = os.environ.get("GITHUB_TOKEN", "")
+          MIRROR = os.environ.get("GIT_MIRROR_DIR", "")
+          UPSTREAM = "HW688/Steam-Inventory"
+          APPIDS = ["332780","366890","581430","595340","248670","496500","1901380","314700","770440","847880","538660","448250","354750","945700","473580","568650","2564050"]
+          gh = s1.GitHubClient(REPO, TOKEN)
+          main_keys = s1.load_depot_keys_from_main(gh)
+          api_lock = threading.Lock()
+          api_cache = {}
+
+          def fast_depots(appid):
+              sources = [
+                  ("SteamCMD", f"https://api.steamcmd.net/v1/info/{appid}", lambda d: d.get("data", {}).get(str(appid), {}).get("depots", {}), {}),
+                  ("9178666", f"https://api.9178666.xyz/cmd/{appid}", lambda d: d.get("data", {}).get(str(appid), {}).get("depots", {}), {"X-Client-Auth": "CaiGames-pvzcxw", "Accept": "application/json"}),
+              ]
+              for name, url, extractor, extra_headers in sources:
+                  try:
+                      headers = {"User-Agent": s1.USER_AGENT}
+                      headers.update(extra_headers)
+                      resp = requests.get(url, headers=headers, timeout=8, verify=False)
+                      if resp.status_code != 200:
+                          continue
+                      depots = extractor(resp.json())
+                      if isinstance(depots, dict) and depots:
+                          return depots
+                  except Exception:
+                      continue
+              return {}
+
+          def owner_depots(appid):
+              key = str(appid)
+              with api_lock:
+                  if key in api_cache:
+                      return api_cache[key]
+              depots = fast_depots(key)
+              if not depots:
+                  try:
+                      depots = s1.fetch_api_depot_metadata(key) or {}
+                  except Exception:
+                      depots = {}
+              with api_lock:
+                  api_cache[key] = depots
+              return depots
+
+          def latest_from(depots):
+              latest = {}
+              if not isinstance(depots, dict):
+                  return latest
+              for depot_id, info in depots.items():
+                  depot = str(depot_id)
+                  if not depot.isdigit() or not isinstance(info, dict):
+                      continue
+                  gid = s1._gid_from_depot_info(info)
+                  if gid:
+                      latest[depot] = str(gid)
+                      continue
+                  from_app = info.get("depotfromapp")
+                  if from_app:
+                      owner = owner_depots(str(from_app))
+                      gid = s1._gid_from_depot_info(owner.get(depot)) if isinstance(owner, dict) else None
+                      if gid:
+                          latest[depot] = str(gid)
+              return latest
+
+          def raw_or_jsd(repo, branch, path, timeout=25):
+              for attempt in range(3):
+                  try:
+                      r = requests.get(f"https://raw.githubusercontent.com/{repo}/{branch}/{path}", timeout=timeout, verify=False)
+                      if r.status_code == 200:
+                          return r.text
+                      if r.status_code == 404:
+                          break
+                  except Exception:
+                      pass
+                  time.sleep(1 + attempt)
+              try:
+                  r = requests.get(f"https://cdn.jsdelivr.net/gh/{repo}@{branch}/{path}", timeout=timeout, verify=False)
+                  if r.status_code == 200:
+                      return r.text
+              except Exception:
+                  pass
+              return None
+
+          def parse_lua(content):
+              parsed = s1.parse_lua(content)
+              adds = set()
+              for line in content.split("\n"):
+                  typ, depot = s1._lua_command(line)
+                  if typ == "add" and depot:
+                      adds.add(depot)
+              return parsed, adds
+
+          def rebuild(content, latest, add_depots):
+              parsed, _ = parse_lua(content)
+              existing = parsed["manifests"]
+              target = {}
+              for depot, gid in existing.items():
+                  if str(depot).isdigit() and str(gid).isdigit() and set(str(gid)) != {"0"}:
+                      target[str(depot)] = str(gid)
+              for depot, gid in latest.items():
+                  if depot in add_depots or depot in existing:
+                      if str(depot).isdigit() and str(gid).isdigit() and set(str(gid)) != {"0"}:
+                          target[str(depot)] = str(gid)
+              output = []
+              emitted = set()
+              for line in content.split("\n"):
+                  typ, depot = s1._lua_command(line)
+                  if typ == "set":
+                      continue
+                  output.append(line)
+                  if typ == "add" and depot in target and depot not in emitted:
+                      indent = line[: len(line) - len(line.lstrip())]
+                      output.append(f'{indent}setManifestid({depot}, "{target[depot]}")')
+                      emitted.add(depot)
+              for depot in sorted(existing, key=lambda x: int(x) if x.isdigit() else 0):
+                  if depot not in emitted and depot in target:
+                      output.append(f'setManifestid({depot}, "{target[depot]}")')
+                      emitted.add(depot)
+              new_content = "\n".join(output)
+              return new_content, s1.parse_lua(new_content)["manifests"]
+
+          manifest_cache = {}
+          cache_lock = threading.Lock()
+          stats = {"total": len(APPIDS), "updated": 0, "failed": 0, "manifests_added": 0, "manifests_deleted": 0}
+
+          def download_manifest_any(depot, gid, keys):
+              ckey = (str(depot), str(gid))
+              with cache_lock:
+                  cached = manifest_cache.get(ckey)
+              if cached is not None:
+                  return cached
+              data, src = b"", ""
+              for attempt in range(2):
+                  data, src = s1.download_manifest(depot, gid, keys)
+                  if data:
+                      break
+                  if attempt == 0:
+                      time.sleep(2)
+              if not data:
+                  session = s1.create_steam_session()
+                  try:
+                      for _, code in s1.iter_manifest_codes(gid, depot):
+                          for template in s1.CONTENT_SERVER_TEMPLATES:
+                              try:
+                                  resp = session.get(template.format(depot_id=depot, gid=gid, code=code), timeout=40)
+                                  if resp.status_code == 200 and len(resp.content) > 10:
+                                      s1.DepotManifest(resp.content)
+                                      data = resp.content
+                                      break
+                              except Exception:
+                                  continue
+                          if data:
+                              break
+                  finally:
+                      session.close()
+              if data:
+                  with cache_lock:
+                      manifest_cache[ckey] = data
+              return data
+
+          def process(branch):
+              try:
+                  if branch == "2564050":
+                      base_lua = "addappid(2564051)\n"
+                  else:
+                      base_lua = raw_or_jsd(UPSTREAM, branch, f"{branch}.lua")
+                      if not base_lua:
+                          return f"FAILED upstream lua missing"
+                  parsed, add_depots = parse_lua(base_lua)
+                  upstream_sets = parsed.get("manifests", {})
+                  latest = latest_from(fast_depots(branch))
+                  src = "api"
+                  if not any(d in latest for d in add_depots):
+                      raw_json = raw_or_jsd(REPO, branch, f"{branch}.json")
+                      latest_json = {}
+                      if raw_json:
+                          try:
+                              j = json.loads(raw_json)
+                              latest_json = latest_from(j.get("depot") or j.get("depots") or {})
+                          except Exception:
+                              pass
+                      if any(d in latest_json for d in add_depots):
+                          latest = latest_json
+                          src = "json"
+                  merged = {}
+                  for d in add_depots:
+                      if d in latest:
+                          merged[d] = latest[d]
+                      elif d in upstream_sets and str(upstream_sets[d]).isdigit() and set(str(upstream_sets[d])) != {"0"}:
+                          merged[d] = str(upstream_sets[d])
+                  if not any(d in merged for d in add_depots):
+                      return f"SKIPPED no gid for add_depots {sorted(add_depots)}"
+                  new_lua, new_map = rebuild(base_lua, merged, add_depots)
+                  existing_files = s1.git_list_manifest_files(MIRROR, branch)
+                  expected = {f"{d}_{g}.manifest" for d, g in new_map.items() if str(d).isdigit() and str(g).isdigit() and set(str(g)) != {"0"}}
+                  missing = sorted(expected - existing_files)
+                  stale = sorted(existing_files - expected)
+                  keys = dict(main_keys)
+                  keys.update(parsed.get("keys", {}))
+                  additions = {f"{branch}.lua": new_lua.encode("utf-8")}
+                  for fname in missing:
+                      depot, gid = fname[:-len(".manifest")].split("_", 1)
+                      data = download_manifest_any(depot, gid, keys)
+                      if not data:
+                          return f"FAILED manifest {fname} download failed"
+                      additions[fname] = data
+                  s1.git_commit_branch(MIRROR, branch, additions, stale, f"Fix wrong depots in {branch}.lua and align manifests")
+                  return f"UPDATED src={src} add={sorted(add_depots)} sets={sorted(new_map.items())} manifests_added={len(missing)} deleted={len(stale)}"
+              except Exception as exc:
+                  return f"FAILED {type(exc).__name__}: {exc}"
+
+          results = []
+          for b in APPIDS:
+              msg = process(b)
+              results.append((b, msg))
+              print(b, msg[:800])
+              if msg.startswith("UPDATED"):
+                  stats["updated"] += 1
+                  m = re.search(r"manifests_added=(\d+) deleted=(\d+)", msg)
+                  if m:
+                      stats["manifests_added"] += int(m.group(1))
+                      stats["manifests_deleted"] += int(m.group(2))
+              else:
+                  stats["failed"] += 1
+          print("FINAL " + " ".join(f"{k}={v}" for k, v in stats.items()))
+          if stats["updated"]:
+              errs = s1.git_push_branches(MIRROR, [b for b, m in results if m.startswith("UPDATED")])
+              print("PUSH_ERRORS", errs)
+          sys.exit(1 if stats["failed"] else 0)
+          PY
