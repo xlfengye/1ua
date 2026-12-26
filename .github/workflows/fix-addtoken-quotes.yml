@@ -10,6 +10,11 @@ jobs:
   fix:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -31,6 +36,8 @@ jobs:
       - name: Scan addtoken lines
         env:
           GITHUB_REPOSITORY: ${{ github.repository }}
+          SHARD_INDEX: ${{ matrix.shard }}
+          SHARD_TOTAL: "6"
         run: |
           python - <<'PY'
           import os, re, sys, time, random, threading, requests
@@ -39,8 +46,10 @@ jobs:
           from requests.adapters import HTTPAdapter
 
           REPO = os.environ.get("GITHUB_REPOSITORY", "xlfengye/1ua")
-          BRANCHES = [x.strip() for x in Path("branches.txt").read_text(encoding="utf-8", errors="replace").splitlines() if x.strip()]
-          BRANCHES = [b for b in BRANCHES if b.isdigit()]
+          ALL_BRANCHES = sorted([x.strip() for x in Path("branches.txt").read_text(encoding="utf-8", errors="replace").splitlines() if x.strip() and x.strip().isdigit()])
+          SHARD_INDEX = int(os.environ.get("SHARD_INDEX", "0"))
+          SHARD_TOTAL = int(os.environ.get("SHARD_TOTAL", "1"))
+          BRANCHES = [b for i, b in enumerate(ALL_BRANCHES) if i % SHARD_TOTAL == SHARD_INDEX]
           OUTDIR = Path("fixed_lua")
           OUTDIR.mkdir(exist_ok=True)
           LINE_RE = re.compile(r'^(\s*)addtoken\s*\(\s*([^,]+?)\s*,\s*([^)]*?)\s*\)(\s*(?:--.*)?)$')
@@ -54,7 +63,7 @@ jobs:
           samples = []
           errors = []
           start_time = time.time()
-          print(f"SCAN_START branches={len(BRANCHES)}", flush=True)
+          print(f"SCAN_START shard={SHARD_INDEX}/{SHARD_TOTAL} all={len(ALL_BRANCHES)} branches={len(BRANCHES)}", flush=True)
 
           def get_session():
               s = getattr(local, "session", None)
@@ -140,11 +149,10 @@ jobs:
               print("FETCH_ERRORS " + str(errors[:10]), flush=True)
           print("AFFECTED_LIST " + ",".join(affected[:50]), flush=True)
           if error_count:
-              sys.exit(2)
+              Path("errors.txt").write_text("\n".join(f"{b}\t{e}" for b, e in errors), encoding="utf-8")
           PY
 
       - name: Prepare git askpass
-        if: ${{ hashFiles('affected.txt') != '' }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -158,7 +166,6 @@ jobs:
           chmod +x /tmp/git-askpass.sh
 
       - name: Clone mirror
-        if: ${{ hashFiles('affected.txt') != '' }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GIT_ASKPASS: /tmp/git-askpass.sh
@@ -172,7 +179,6 @@ jobs:
           fi
 
       - name: Fix branches
-        if: ${{ hashFiles('affected.txt') != '' }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
