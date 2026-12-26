@@ -2,7 +2,7 @@ addappid(3816120)
 
 -- Main Depots
 addappid(3816121, 1, "df2be544e7b8b4a91edfab77c8a43c9994472b7c8308dbee51143b05fd6512dc") -- (windows)
-setManifestid(3816121, "3442542646437929745", 107581084067)
+setManifestid(3816121, "1015550104536043772")
 
 -- Shared Depots (Runtimes / Launchers / ETC)
 addappid(228988, 1, "1845444d5e2cfd0ae65ae4a8fedb6e2fbf776fcc5b913ab4ac461bc9a74f8358") -- (windows)
