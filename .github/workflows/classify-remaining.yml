@@ -227,7 +227,7 @@ jobs:
           def load_skip():
               import io, zipfile
               headers = {"Authorization": f"Bearer {os.environ['GH_TOKEN']}", "Accept": "application/vnd.github+json", "User-Agent": "classify"}
-              r = requests.get(f"https://api.github.com/repos/{REPO}/actions/runs/51879633486/logs", headers=headers, timeout=120)
+              r = requests.get(f"https://api.github.com/repos/{REPO}/actions/runs/51894327906/logs", headers=headers, timeout=120)
               r.raise_for_status()
               skip = set()
               z = zipfile.ZipFile(io.BytesIO(r.content))
@@ -235,13 +235,8 @@ jobs:
                   if not name.endswith(".txt"):
                       continue
                   data = z.read(name).decode("utf-8", "ignore")
-                  for m in re.finditer(r"\] (\d+): (?:updated|failed) ", data):
+                  for m in re.finditer(r"\bRES\s+(\d+)\s+read_error\b", data):
                       skip.add(m.group(1))
-              j = requests.get(f"https://raw.githubusercontent.com/{REPO}/main/game_lists_cache.json", timeout=30, verify=False)
-              j.raise_for_status()
-              for v in j.json().get("data", {}).values():
-                  if isinstance(v, list):
-                      skip.update(str(x) for x in v if str(x).isdigit())
               return skip
 
           def main():
