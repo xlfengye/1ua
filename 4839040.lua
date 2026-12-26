@@ -2,7 +2,7 @@ addappid(4839040)
 
 -- Main Depots
 addappid(4839041, 1, "a104264b2c555a3e73ac2133c9e965e3882197e6ae23e402755b3ca6a14bfd54")
-setManifestid(4839041, "5080956577936949662", 2495791584)
+setManifestid(4839041, "4496598739613366154")
 
 -- DLC's (with depot keys)
 -- X-Keepers Demo (AppID: 4933320)
