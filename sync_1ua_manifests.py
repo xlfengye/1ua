@@ -417,7 +417,7 @@ def _lua_command(line: str) -> tuple[str | None, str | None]:
 
 
 def regenerate_lua_latest(content: str, latest_map: dict[str, str]):
-    """只替换/补齐需要变更的 setManifestid，保留其余行原样，避免无意义改写。"""
+    """只替换已有 setManifestid 的旧 gid，保留其余行原样，避免无意义改写或新增未知 depot。"""
     existing = parse_lua(content)["manifests"]
     target_map = dict(existing)
     for depot_id, gid in latest_map.items():
@@ -451,11 +451,6 @@ def regenerate_lua_latest(content: str, latest_map: dict[str, str]):
             continue
 
         output.append(line)
-        if typ == "add" and depot_id in target_map and depot_id not in emitted and depot_id not in existing:
-            indent = line[: len(line) - len(line.lstrip())]
-            output.append(f'{indent}setManifestid({depot_id}, "{target_map[depot_id]}")')
-            emitted.add(depot_id)
-            changed_depots.add(depot_id)
 
     # 保留没有对应 addappid 行的旧 setManifestid
     for depot_id, gid in existing.items():
