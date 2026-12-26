@@ -2,7 +2,7 @@ addappid(4688700)
 
 -- Main Depots
 addappid(4688701, 1, "767c20e0946c0ccc6da86b573ffdb9e555c083ec84d248699867af7a63f36f8f")
-setManifestid(4688701, "1316343337126497527", 29775031023)
+setManifestid(4688701, "1854547442474323264")
 
 -- DLC's (with depot keys)
 -- Project Exhibitionist Demo (AppID: 5265160)
