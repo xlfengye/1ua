@@ -29,6 +29,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
 import re
@@ -36,8 +37,10 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+import uuid
 import zlib
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -74,6 +77,14 @@ DRY_RUN = env_bool("DRY_RUN", False)
 PRUNE = env_bool("PRUNE", True)
 MANIFESTHUB_API_KEY = os.environ.get("MANIFESTHUB_API_KEY", "").strip()
 CURSOR_FILE = Path(os.environ.get("CURSOR_FILE", ".cursor/state.json"))
+EXCLUDE_FILE = Path(os.environ.get("EXCLUDE_FILE", "game_lists_cache.json"))
+FULL_SWEEP = env_bool("FULL_SWEEP", False)
+GIT_MIRROR_DIR = os.environ.get("GIT_MIRROR_DIR", "").strip()
+try:
+    WORKERS = max(1, int(os.environ.get("WORKERS", "1") or "1"))
+except ValueError:
+    WORKERS = 1
+PROTECTED_APPIDS: set[str] = set()
 
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -112,6 +123,28 @@ STEAMWORKS_SHARED_MAX = 229020
 
 def log(msg: str) -> None:
     print(msg, flush=True)
+
+
+def load_excluded_appids() -> set[str]:
+    """读取 game_lists_cache.json 中所有分组里的 AppID。"""
+    if not EXCLUDE_FILE.exists():
+        raise RuntimeError(f"缺少排除列表文件: {EXCLUDE_FILE}")
+    data = json.loads(EXCLUDE_FILE.read_text(encoding="utf-8"))
+    body = data.get("data", data) if isinstance(data, dict) else data
+    out: set[str] = set()
+    if isinstance(body, dict):
+        for values in body.values():
+            if isinstance(values, list):
+                for value in values:
+                    text = str(value).strip()
+                    if text.isdigit():
+                        out.add(text)
+    elif isinstance(body, list):
+        for value in body:
+            text = str(value).strip()
+            if text.isdigit():
+                out.add(text)
+    return out
 
 
 # ==================== GitHub API ====================
@@ -282,6 +315,164 @@ def parse_lua(content: str) -> dict:
         "manifests": manifest_map,
         "keys": keys,
     }
+
+
+# ==================== 最新 GID 获取 / Lua 更新 ====================
+LATEST_API_SOURCES = [
+    ("CaiGames", lambda appid: f"https://api.caigames.cn/api/app/{appid}"),
+    ("SteamCMD", lambda appid: f"https://api.steamcmd.net/v1/info/{appid}"),
+    ("SteamUI", lambda appid: f"https://steamui.com/api/get_appinfo.php?appid={appid}"),
+    ("SteamStore", lambda appid: f"https://store.steampowered.com/api/appdetails?appids={appid}&l=english"),
+]
+
+
+def _gid_from_depot_info(depot_info: dict) -> str | None:
+    if not isinstance(depot_info, dict):
+        return None
+    manifests = depot_info.get("manifests")
+    if not isinstance(manifests, dict):
+        return None
+    manifest = manifests.get("public") or manifests.get("beta")
+    if not isinstance(manifest, dict):
+        return None
+    gid = manifest.get("gid")
+    if gid is not None and str(gid).isdigit():
+        return str(gid)
+    return None
+
+
+def fetch_latest_depot_manifest(appid: str) -> tuple[dict[str, str], str]:
+    """从多个 API 源获取该 AppID 最新的 depot → manifest gid。"""
+    for name, url_func in LATEST_API_SOURCES:
+        url = url_func(appid)
+        try:
+            resp = requests.get(url, headers={"User-Agent": USER_AGENT}, timeout=15, verify=False)
+            if resp.status_code != 200:
+                continue
+            result: dict[str, str] = {}
+            if name in ("CaiGames", "SteamCMD"):
+                data = resp.json()
+                if name == "CaiGames":
+                    depots = data.get("data", {}).get("app", {}).get("depots", {})
+                else:
+                    depots = data.get("data", {}).get(str(appid), {}).get("depots", {})
+                if isinstance(depots, dict):
+                    for depot_id, depot_info in depots.items():
+                        if str(depot_id).isdigit():
+                            gid = _gid_from_depot_info(depot_info)
+                            if gid:
+                                result[str(depot_id)] = gid
+            elif name == "SteamUI":
+                import vdf
+
+                data = vdf.loads(resp.text)
+
+                def extract(obj, current_depot=None):
+                    out = {}
+                    if isinstance(obj, dict):
+                        if "manifests" in obj and "public" in obj["manifests"]:
+                            gid = obj["manifests"]["public"].get("gid")
+                            if gid and current_depot:
+                                out[str(current_depot)] = str(gid)
+                        for k, v in obj.items():
+                            if str(k).isdigit():
+                                out.update(extract(v, str(k)))
+                            else:
+                                out.update(extract(v, current_depot))
+                    elif isinstance(obj, list):
+                        for item in obj:
+                            out.update(extract(item, current_depot))
+                    return out
+
+                result = extract(data)
+            elif name == "SteamStore":
+                data = resp.json()
+                app_data = data.get(str(appid), {})
+                if app_data.get("success"):
+                    depots = app_data.get("data", {}).get("depots", {})
+                    if isinstance(depots, dict):
+                        for depot_id, depot_info in depots.items():
+                            if str(depot_id).isdigit():
+                                gid = _gid_from_depot_info(depot_info)
+                                if gid:
+                                    result[str(depot_id)] = gid
+            if result:
+                return result, name
+        except Exception:
+            continue
+    return {}, ""
+
+
+def _lua_command(line: str) -> tuple[str | None, str | None]:
+    code = strip_lua_comment(line).strip()
+    if not code:
+        return None, None
+    m = re.match(r"addappid\s*\(\s*(\d+)", code, re.IGNORECASE)
+    if m:
+        return "add", m.group(1)
+    m = re.match(r"setmanifestid\s*\(\s*(\d+)\s*,", code, re.IGNORECASE)
+    if m:
+        return "set", m.group(1)
+    return None, None
+
+
+def regenerate_lua_latest(content: str, latest_map: dict[str, str]):
+    """只替换/补齐需要变更的 setManifestid，保留其余行原样，避免无意义改写。"""
+    existing = parse_lua(content)["manifests"]
+    target_map = dict(existing)
+    for depot_id, gid in latest_map.items():
+        depot_text = str(depot_id)
+        gid_text = str(gid)
+        if depot_text.isdigit() and gid_text.isdigit() and set(gid_text) != {"0"}:
+            target_map[depot_text] = gid_text
+
+    lines = content.split("\n")
+    output: list[str] = []
+    emitted: set[str] = set()
+    changed_depots: set[str] = set()
+    for line in lines:
+        typ, depot_id = _lua_command(line)
+        if typ == "set" and depot_id in target_map:
+            new_gid = target_map[depot_id]
+            old_gid = existing.get(depot_id)
+            m_gid = re.search(r"setmanifestid\s*\(\s*\d+\s*,\s*[\"']?(\d+)", strip_lua_comment(line), re.IGNORECASE)
+            line_gid = m_gid.group(1) if m_gid else None
+            if depot_id in emitted:
+                # 去掉重复的 setManifestid 行
+                changed_depots.add(depot_id)
+                continue
+            if line_gid == new_gid:
+                output.append(line)
+            else:
+                indent = line[: len(line) - len(line.lstrip())]
+                output.append(f'{indent}setManifestid({depot_id}, "{new_gid}")')
+                changed_depots.add(depot_id)
+            emitted.add(depot_id)
+            continue
+
+        output.append(line)
+        if typ == "add" and depot_id in target_map and depot_id not in emitted and depot_id not in existing:
+            indent = line[: len(line) - len(line.lstrip())]
+            output.append(f'{indent}setManifestid({depot_id}, "{target_map[depot_id]}")')
+            emitted.add(depot_id)
+            changed_depots.add(depot_id)
+
+    # 保留没有对应 addappid 行的旧 setManifestid
+    for depot_id, gid in existing.items():
+        if depot_id not in emitted:
+            output.append(f'setManifestid({depot_id}, "{target_map.get(depot_id, gid)}")')
+            emitted.add(depot_id)
+            changed_depots.add(depot_id)
+
+    new_content = "\n".join(output)
+    new_map = parse_lua(new_content)["manifests"]
+    changes = []
+    for depot_id in sorted(changed_depots, key=lambda x: int(x) if x.isdigit() else 0):
+        old_gid = existing.get(depot_id)
+        new_gid = new_map.get(depot_id)
+        if old_gid != new_gid:
+            changes.append((depot_id, old_gid, new_gid))
+    return new_content, changes, new_map
 
 
 # ==================== 共享仓库过滤 ====================
@@ -608,6 +799,101 @@ def load_depot_keys_from_main(gh: GitHubClient) -> dict[str, str]:
     return {str(k): str(v).lower() for k, v in data.items() if isinstance(v, str)}
 
 
+# ==================== Git 镜像快速模式 ====================
+def run_git(mirror: str, args: list[str], env: dict | None = None, timeout: int = 180) -> subprocess.CompletedProcess:
+    cmd = ["git", f"--git-dir={mirror}"] + args
+    proc = subprocess.run(cmd, capture_output=True, env=env, timeout=timeout)
+    if proc.returncode != 0:
+        raise RuntimeError(proc.stderr.decode("utf-8", "replace")[:500])
+    return proc
+
+
+def git_list_manifest_files(mirror: str, branch: str) -> set[str]:
+    proc = run_git(mirror, ["ls-tree", "-r", "--name-only", f"refs/heads/{branch}"])
+    out = set()
+    for name in proc.stdout.decode("utf-8", "replace").splitlines():
+        if "/" not in name and re.fullmatch(r"\d+_\d+\.manifest", name):
+            out.add(name)
+    return out
+
+
+def git_write_blob(mirror: str, data: bytes) -> str:
+    store = f"blob {len(data)}\0".encode("ascii") + data
+    sha = hashlib.sha1(store).hexdigest()
+    obj = Path(mirror) / "objects" / sha[:2] / sha[2:]
+    if not obj.exists():
+        obj.parent.mkdir(parents=True, exist_ok=True)
+        tmp = obj.with_name(f"{sha[2:]}.{uuid.uuid4().hex}.tmp")
+        tmp.write_bytes(zlib.compress(store))
+        os.replace(tmp, obj)
+    return sha
+
+
+def git_commit_branch(
+    mirror: str,
+    branch: str,
+    additions: dict[str, bytes],
+    deletions: list[str],
+    message: str,
+) -> str:
+    env = os.environ.copy()
+    env.setdefault("GIT_AUTHOR_NAME", "manifest-sync-bot")
+    env.setdefault("GIT_AUTHOR_EMAIL", "manifest-sync-bot@users.noreply.github.com")
+    env.setdefault("GIT_COMMITTER_NAME", env["GIT_AUTHOR_NAME"])
+    env.setdefault("GIT_COMMITTER_EMAIL", env["GIT_AUTHOR_EMAIL"])
+    idx = Path(tempfile.gettempdir()) / f"1ua-idx-{branch}-{uuid.uuid4().hex}"
+    env["GIT_INDEX_FILE"] = str(idx)
+    try:
+        run_git(mirror, ["read-tree", f"refs/heads/{branch}"], env=env)
+        for path, data in additions.items():
+            blob = git_write_blob(mirror, data)
+            run_git(mirror, ["update-index", "--add", "--cacheinfo", f"100644,{blob},{path}"], env=env)
+        for path in deletions:
+            run_git(mirror, ["update-index", "--force-remove", path], env=env)
+        tree = run_git(mirror, ["write-tree"], env=env).stdout.decode().strip()
+        parent = run_git(mirror, ["rev-parse", f"refs/heads/{branch}"]).stdout.decode().strip()
+        commit = run_git(mirror, ["commit-tree", tree, "-p", parent, "-m", message]).stdout.decode().strip()
+        run_git(mirror, ["update-ref", f"refs/heads/{branch}", commit])
+        return commit
+    finally:
+        for p in (idx, Path(str(idx) + ".lock")):
+            try:
+                p.unlink()
+            except FileNotFoundError:
+                pass
+
+
+def git_push_branches(mirror: str, branches: list[str]) -> list[tuple[str, str]]:
+    if not branches:
+        return []
+    failed: list[tuple[str, str]] = []
+    batch = ["git", f"--git-dir={mirror}", "push", "--porcelain", "origin"]
+    batch += [f"refs/heads/{b}:refs/heads/{b}" for b in branches]
+    try:
+        proc = subprocess.run(batch, capture_output=True, text=True, timeout=900)
+    except Exception as exc:
+        proc = None
+        failed = [(b, f"push 异常: {exc}") for b in branches]
+    if proc is not None and proc.returncode == 0:
+        return []
+    if proc is not None:
+        log(f"  [warn] 批量 push 失败，改为逐个分支重试: {(proc.stderr or proc.stdout)[:300]}")
+    for b in branches:
+        try:
+            p = subprocess.run(
+                ["git", f"--git-dir={mirror}", "push", "--porcelain", "origin", f"refs/heads/{b}:refs/heads/{b}"],
+                capture_output=True,
+                text=True,
+                timeout=300,
+            )
+        except Exception as exc:
+            failed.append((b, f"{type(exc).__name__}: {exc}"))
+            continue
+        if p.returncode != 0:
+            failed.append((b, (p.stderr or p.stdout)[:240]))
+    return failed
+
+
 def sync_branch(gh: GitHubClient, branch: str, main_keys: dict[str, str], do_prune: bool) -> dict:
     result = {
         "branch": branch,
@@ -617,11 +903,18 @@ def sync_branch(gh: GitHubClient, branch: str, main_keys: dict[str, str], do_pru
         "stale": [],
         "added": [],
         "deleted": [],
+        "lua_updated": False,
+        "lua_changes": [],
+        "lua_source": "",
         "status": "skip",
         "error": "",
     }
     if not branch.isdigit():
         result["error"] = "非数字分支，跳过"
+        return result
+    if branch in PROTECTED_APPIDS:
+        result["status"] = "protected"
+        result["error"] = "在 game_lists_cache.json 排除列表，整分支跳过"
         return result
 
     lua_resp = gh.raw_get(branch, f"{branch}.lua")
@@ -632,19 +925,36 @@ def sync_branch(gh: GitHubClient, branch: str, main_keys: dict[str, str], do_pru
     if lua_resp.status_code != 200:
         result["error"] = f"读取 Lua HTTP {lua_resp.status_code}"
         return result
-    parsed = parse_lua(lua_resp.text)
-    manifest_map: dict[str, str] = parsed["manifests"]
+    lua_text = lua_resp.text
     appid = branch
 
-    tree = gh.get_tree(branch)
-    entries = tree.get("tree", [])
-    existing_manifests = set()
-    for item in entries:
-        if item.get("type") != "blob":
-            continue
-        name = item.get("path", "")
-        if "/" not in name and re.fullmatch(r"\d+_\d+\.manifest", name):
-            existing_manifests.add(name)
+    latest_map, latest_source = fetch_latest_depot_manifest(appid)
+    new_lua_text = lua_text
+    lua_changes = []
+    if latest_map:
+        new_lua_text, lua_changes, _ = regenerate_lua_latest(lua_text, latest_map)
+        result["lua_source"] = latest_source
+    else:
+        result["lua_warning"] = "未从 API 获取到最新 gid，保留旧 Lua"
+    lua_changed = new_lua_text != lua_text
+    result["lua_updated"] = lua_changed
+    result["lua_changes"] = lua_changes
+
+    parsed = parse_lua(new_lua_text)
+    manifest_map: dict[str, str] = parsed["manifests"]
+
+    if GIT_MIRROR_DIR:
+        existing_manifests = git_list_manifest_files(GIT_MIRROR_DIR, branch)
+    else:
+        tree = gh.get_tree(branch)
+        entries = tree.get("tree", [])
+        existing_manifests = set()
+        for item in entries:
+            if item.get("type") != "blob":
+                continue
+            name = item.get("path", "")
+            if "/" not in name and re.fullmatch(r"\d+_\d+\.manifest", name):
+                existing_manifests.add(name)
 
     meta = load_branch_metadata(appid, gh, branch)
     # 若元数据缺少这些 setManifestid 的 depot，查 API 补
@@ -706,30 +1016,40 @@ def sync_branch(gh: GitHubClient, branch: str, main_keys: dict[str, str], do_pru
         # 有缺失没补齐时不做任何修改，避免删旧后缺文件
         return result
 
-    if not additions and not stale_files:
+    all_additions = dict(additions)
+    if lua_changed:
+        all_additions[f"{branch}.lua"] = new_lua_text.encode("utf-8")
+
+    if not all_additions and not stale_files:
         result["status"] = "ok"
         return result
 
     if DRY_RUN:
-        result["added"] = sorted(additions)
+        result["added"] = sorted(all_additions)
         result["deleted"] = stale_files
         result["status"] = "dry-run"
         return result
 
-    ref = gh.get_ref(branch)
-    head_sha = ref["object"]["sha"]
-    commit = gh.get_commit(head_sha)
-    base_tree = commit["tree"]["sha"]
-    msg_lines = [f"Sync manifests for {branch}.lua"]
+    msg_lines = [f"Sync manifests/lua for {branch}.lua"]
+    if lua_changed:
+        msg_lines.append(f"- update: {branch}.lua (latest manifest gid, {len(lua_changes)} depot changed)")
     if additions:
         msg_lines.append(f"- add: {len(additions)} manifest(s)")
     if stale_files:
         msg_lines.append(f"- remove: {len(stale_files)} stale manifest(s)")
     msg_lines.append("Generated by manifest-sync workflow")
-    new_tree = gh.create_tree(base_tree, additions, stale_files)
-    new_commit = gh.create_commit("\n".join(msg_lines), new_tree, [head_sha])
-    gh.update_ref(branch, new_commit)
-    result["added"] = sorted(additions)
+    message = "\n".join(msg_lines)
+    if GIT_MIRROR_DIR:
+        git_commit_branch(GIT_MIRROR_DIR, branch, all_additions, stale_files, message)
+    else:
+        ref = gh.get_ref(branch)
+        head_sha = ref["object"]["sha"]
+        commit = gh.get_commit(head_sha)
+        base_tree = commit["tree"]["sha"]
+        new_tree = gh.create_tree(base_tree, all_additions, stale_files)
+        new_commit = gh.create_commit(message, new_tree, [head_sha])
+        gh.update_ref(branch, new_commit)
+    result["added"] = sorted(all_additions)
     result["deleted"] = stale_files
     result["status"] = "updated"
     return result
@@ -737,6 +1057,15 @@ def sync_branch(gh: GitHubClient, branch: str, main_keys: dict[str, str], do_pru
 
 # ==================== 分支选择 ====================
 def discover_numeric_branches() -> list[str]:
+    branches = []
+    if GIT_MIRROR_DIR:
+        refs = run_git(GIT_MIRROR_DIR, ["for-each-ref", "--format=%(refname:short)", "refs/heads"])
+        for name in refs.stdout.decode("utf-8", "replace").splitlines():
+            name = name.strip()
+            if name.isdigit():
+                branches.append(name)
+        branches.sort(key=int)
+        return branches
     url = f"https://github.com/{REPO}.git"
     proc = subprocess.run(
         ["git", "ls-remote", "--heads", url],
@@ -746,7 +1075,6 @@ def discover_numeric_branches() -> list[str]:
     )
     if proc.returncode != 0:
         raise RuntimeError(f"git ls-remote 失败: {proc.stderr[:400]}")
-    branches = []
     for line in proc.stdout.splitlines():
         parts = line.split("\t", 1)
         if len(parts) != 2:
@@ -776,6 +1104,17 @@ def select_branches(limit: int) -> list[str]:
     all_branches = discover_numeric_branches()
     if not all_branches:
         return []
+    if FULL_SWEEP:
+        shard_total = max(1, int(os.environ.get("SHARD_TOTAL", "1") or "1"))
+        shard_index = int(os.environ.get("SHARD_INDEX", "0") or "0") % shard_total
+        if shard_total > 1:
+            all_branches = [b for i, b in enumerate(all_branches) if i % shard_total == shard_index]
+        chosen = all_branches if limit <= 0 else all_branches[:limit]
+        log(
+            f"全量模式: 筛选后 {len(all_branches)} 个，"
+            f"shard={shard_index}/{shard_total}，本次 {len(chosen)} 个"
+        )
+        return chosen
     cursor = 0
     try:
         if CURSOR_FILE.exists():
@@ -797,16 +1136,33 @@ def select_branches(limit: int) -> list[str]:
 
 # ==================== 主流程 ====================
 def main() -> int:
+    global PROTECTED_APPIDS
     if not TOKEN and not DRY_RUN:
         log("[FATAL] 缺少 GITHUB_TOKEN，且不是 DRY_RUN")
         return 2
+    try:
+        PROTECTED_APPIDS = load_excluded_appids()
+    except Exception as exc:
+        log(f"[FATAL] 读取排除列表失败: {exc}")
+        return 2
+    log(f"排除列表(game_lists_cache.json): {len(PROTECTED_APPIDS)} 个 AppID，整分支跳过")
+
     limit_raw = os.environ.get("LIMIT", "100").strip()
     try:
         limit = int(limit_raw) if limit_raw else 100
     except ValueError:
         limit = 100
+    if FULL_SWEEP and os.environ.get("LIMIT", "").strip() in ("", "0"):
+        limit = 0
+    if GIT_MIRROR_DIR and not Path(GIT_MIRROR_DIR).exists():
+        log(f"[FATAL] GIT_MIRROR_DIR 不存在: {GIT_MIRROR_DIR}")
+        return 2
     branches = select_branches(limit)
-    log(f"仓库: {REPO} | 模式: {'DRY_RUN' if DRY_RUN else 'APPLY'} | PRUNE={PRUNE} | 分支数={len(branches)}")
+    log(
+        f"仓库: {REPO} | 模式: {'DRY_RUN' if DRY_RUN else 'APPLY'} | PRUNE={PRUNE} | "
+        f"FULL={FULL_SWEEP} | mirror={'yes' if GIT_MIRROR_DIR else 'no'} | "
+        f"workers={WORKERS} | 分支数={len(branches)}"
+    )
     gh = GitHubClient(REPO, TOKEN)
     main_keys = load_depot_keys_from_main(gh)
     log(f"main depotkeys 数量: {len(main_keys)}")
@@ -814,12 +1170,68 @@ def main() -> int:
     results = []
     failed = 0
     updated = 0
-    for i, branch in enumerate(branches, 1):
-        log(f"\n[{i}/{len(branches)}] 分支 {branch}")
+    protected = 0
+    lua_updated = 0
+    push_failed = 0
+    pending_push: list[str] = []
+    push_batch = max(1, int(os.environ.get("PUSH_BATCH", "30") or "30"))
+
+    def push_pending():
+        nonlocal pending_push, push_failed
+        if not pending_push or not GIT_MIRROR_DIR:
+            return
+        batch = pending_push
+        pending_push = []
+        log(f"[push] 推送 {len(batch)} 个分支: {','.join(batch[:8])}{'...' if len(batch) > 8 else ''}")
+        errs = git_push_branches(GIT_MIRROR_DIR, batch)
+        if errs:
+            push_failed += len(errs)
+            for b, err in errs[:10]:
+                log(f"  [push-fail] {b}: {err}")
+            if len(errs) > 10:
+                log(f"  [push-fail] 另有 {len(errs)-10} 个分支推送失败")
+
+    def handle_result(idx: int, branch: str, res: dict):
+        nonlocal failed, updated, protected, lua_updated
+        results.append(res)
+        if res.get("lua_updated"):
+            lua_updated += 1
+        if res["status"] == "failed":
+            failed += 1
+        elif res["status"] in ("updated", "dry-run"):
+            updated += 1
+        elif res["status"] == "protected":
+            protected += 1
+        if res["status"] == "updated" and GIT_MIRROR_DIR:
+            pending_push.append(branch)
+            if len(pending_push) >= push_batch:
+                push_pending()
+        if not FULL_SWEEP:
+            log(f"\n[{idx}/{len(branches)}] 分支 {branch}")
+            log(
+                f"  => {res['status']} | expected={len(res['expected'])} excluded={len(res['excluded'])} "
+                f"missing={len(res['missing'])} stale={len(res['stale'])} "
+                f"added={len(res['added'])} deleted={len(res['deleted'])} lua_updated={res.get('lua_updated', False)}"
+            )
+            if res.get("lua_changes"):
+                log("  lua: " + ", ".join(f"{d}:{o}->{n}" for d, o, n in res["lua_changes"][:10]))
+            if res.get("lua_warning"):
+                log(f"  !! {res['lua_warning']}")
+            if res.get("error"):
+                log(f"  !! {res['error']}")
+        else:
+            if idx % 100 == 0 or res["status"] in ("failed", "updated"):
+                log(
+                    f"[{idx}/{len(branches)}] {branch}: {res['status']} "
+                    f"lua={bool(res.get('lua_updated'))} added={len(res['added'])} deleted={len(res['deleted'])}"
+                    + (f" err={res.get('error', '')[:100]}" if res.get("error") else "")
+                )
+
+    def run_one(branch: str) -> dict:
         try:
-            res = sync_branch(gh, branch, main_keys, PRUNE)
+            return sync_branch(gh, branch, main_keys, PRUNE)
         except Exception as exc:
-            res = {
+            return {
                 "branch": branch,
                 "expected": [],
                 "excluded": [],
@@ -827,46 +1239,75 @@ def main() -> int:
                 "stale": [],
                 "added": [],
                 "deleted": [],
+                "lua_updated": False,
+                "lua_changes": [],
+                "lua_source": "",
                 "status": "failed",
                 "error": f"{type(exc).__name__}: {exc}",
             }
-        results.append(res)
-        log(
-            f"  => {res['status']} | expected={len(res['expected'])} excluded={len(res['excluded'])} "
-            f"missing={len(res['missing'])} stale={len(res['stale'])} "
-            f"added={len(res['added'])} deleted={len(res['deleted'])}"
-        )
-        if res.get("error"):
-            log(f"  !! {res['error']}")
-        if res["status"] == "failed":
-            failed += 1
-        elif res["status"] in ("updated", "dry-run"):
-            updated += 1
+
+    if WORKERS > 1 and len(branches) > 1:
+        with ThreadPoolExecutor(max_workers=WORKERS) as pool:
+            future_map = {pool.submit(run_one, b): b for b in branches}
+            done = 0
+            for fut in as_completed(future_map):
+                branch = future_map[fut]
+                done += 1
+                try:
+                    res = fut.result()
+                except Exception as exc:
+                    res = {
+                        "branch": branch,
+                        "expected": [],
+                        "excluded": [],
+                        "missing": [],
+                        "stale": [],
+                        "added": [],
+                        "deleted": [],
+                        "lua_updated": False,
+                        "lua_changes": [],
+                        "lua_source": "",
+                        "status": "failed",
+                        "error": f"{type(exc).__name__}: {exc}",
+                    }
+                handle_result(done, branch, res)
+    else:
+        for i, branch in enumerate(branches, 1):
+            handle_result(i, branch, run_one(branch))
+    push_pending()
 
     # GitHub Actions Step Summary
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY", "")
     if summary_path:
         lines = [
-            "## 1ua manifest 同步结果",
+            "## 1ua manifest / Lua 同步结果",
             "",
             f"- 仓库: {REPO}",
-            f"- 模式: {'DRY_RUN' if DRY_RUN else 'APPLY'}，PRUNE={PRUNE}",
-            f"- 处理分支: {len(branches)}，变更/待变更: {updated}，失败: {failed}",
+            f"- 模式: {'DRY_RUN' if DRY_RUN else 'APPLY'}，PRUNE={PRUNE}，FULL_SWEEP={FULL_SWEEP}",
+            f"- 处理分支: {len(branches)}，变更/待变更: {updated}，失败: {failed}，"
+            f"排除保护: {protected}，Lua 更新: {lua_updated}，push 失败: {push_failed}",
             "",
-            "| 分支 | 状态 | 期望 | 排除共享 | 缺失 | 旧/多余 | 新增 | 删除 | 说明 |",
-            "|---|---|---:|---:|---:|---:|---:|---:|---|",
+            "| 分支 | 状态 | 期望 | 排除共享 | 缺失 | 旧/多余 | 新增 | 删除 | Lua更新 | 说明 |",
+            "|---|---|---:|---:|---:|---:|---:|---:|---|---|",
         ]
-        for res in results:
+        rows = results if len(results) <= 300 else results[:300]
+        for res in rows:
             err = (res.get("error") or "").replace("|", "\\|").replace("\n", " ")[:160]
             lines.append(
                 f"| {res['branch']} | {res['status']} | {len(res['expected'])} | "
                 f"{len(res['excluded'])} | {len(res['missing'])} | {len(res['stale'])} | "
-                f"{len(res['added'])} | {len(res['deleted'])} | {err} |"
+                f"{len(res['added'])} | {len(res['deleted'])} | "
+                f"{'yes' if res.get('lua_updated') else ''} | {err} |"
             )
+        if len(results) > len(rows):
+            lines.append(f"\n> 表格仅显示前 {len(rows)} 个分支，共 {len(results)} 个。")
         Path(summary_path).write_text("\n".join(lines) + "\n", encoding="utf-8")
 
-    log(f"\n完成: {len(branches)} 个分支，变更/待变更 {updated}，失败 {failed}")
-    return 1 if failed else 0
+    log(
+        f"\n完成: {len(branches)} 个分支，变更/待变更 {updated}，失败 {failed}，"
+        f"排除保护 {protected}，Lua 更新 {lua_updated}，push 失败 {push_failed}"
+    )
+    return 1 if (failed or push_failed) else 0
 
 
 if __name__ == "__main__":
