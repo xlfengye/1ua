@@ -847,7 +847,7 @@ def git_commit_branch(
             run_git(mirror, ["update-index", "--force-remove", path], env=env)
         tree = run_git(mirror, ["write-tree"], env=env).stdout.decode().strip()
         parent = run_git(mirror, ["rev-parse", f"refs/heads/{branch}"]).stdout.decode().strip()
-        commit = run_git(mirror, ["commit-tree", tree, "-p", parent, "-m", message]).stdout.decode().strip()
+        commit = run_git(mirror, ["commit-tree", tree, "-p", parent, "-m", message], env=env).stdout.decode().strip()
         run_git(mirror, ["update-ref", f"refs/heads/{branch}", commit])
         return commit
     finally:
