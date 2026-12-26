@@ -3,7 +3,7 @@ addappid(2933200)
 
 -- Main Depots
 addappid(2933201, 1, "69548b2f38dfae77f0668042c978d437d0419d9bf245a73732a37c4af7f12394") -- (windows)
-setManifestid(2933201, "5367373322618108566", 1209488930)
+setManifestid(2933201, "98050854520038031")
 
 -- DLC's (with depot keys)
 -- Tukoni: Forest Keepers - The Artbook (AppID: 5014820)
