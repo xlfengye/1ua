@@ -76,6 +76,7 @@ jobs:
           import json
           import time
           import threading
+          import requests
           from concurrent.futures import ThreadPoolExecutor, as_completed
 
           import sync_1ua_manifests as s1
@@ -149,10 +150,46 @@ jobs:
               return latest
 
           def read_text_file(branch, filename):
-              resp = gh.raw_get(branch, filename)
-              if resp.status_code == 200:
-                  return resp.text
+              last_status = None
+              for attempt in range(3):
+                  try:
+                      resp = gh.raw_get(branch, filename)
+                      last_status = resp.status_code
+                      if resp.status_code == 200:
+                          return resp.text
+                  except Exception:
+                      pass
+                  time.sleep(1 + attempt)
+              # raw.githubusercontent 偶尔限流/502 时，用 jsDelivr 兜底
+              try:
+                  url = f"https://cdn.jsdelivr.net/gh/{REPO}@{branch}/{filename}"
+                  resp = requests.get(url, timeout=20, verify=False)
+                  if resp.status_code == 200:
+                      return resp.text
+              except Exception:
+                  pass
               return None
+
+          def download_manifest_any(depot, gid, keys):
+              data, src = s1.download_manifest(depot, gid, keys)
+              if data:
+                  return data, src
+              # 没有密钥导致无法重打包时，直接保存 CDN 原始 manifest（Steam 原生格式）
+              session = s1.create_steam_session()
+              try:
+                  for source_name, code in s1.iter_manifest_codes(gid, depot):
+                      for template in s1.CONTENT_SERVER_TEMPLATES:
+                          url = template.format(depot_id=depot, gid=gid, code=code)
+                          try:
+                              resp = session.get(url, timeout=30)
+                              if resp.status_code == 200 and len(resp.content) > 10:
+                                  s1.DepotManifest(resp.content)
+                                  return resp.content, f"CDN-raw({source_name})"
+                          except Exception:
+                              continue
+              finally:
+                  session.close()
+              return None, src
 
           def rebuild_lua(content, latest):
               existing = s1.parse_lua(content)["manifests"]
@@ -255,7 +292,7 @@ jobs:
                           depot, gid = stem.split("_", 1)
                       except Exception:
                           continue
-                      data, src = s1.download_manifest(depot, gid, keys)
+                      data, src = download_manifest_any(depot, gid, keys)
                       if not data:
                           return {"branch": branch, "status": "failed", "error": f"manifest download failed {fname}: {src}", "expected": sorted(expected), "missing": missing, "stale": stale, "adds": {}, "lua_updated": lua_changed, "lua_changes": changes, "lua_lines_added": len(added_lines), "deleted": stale}
                       additions[fname] = data
