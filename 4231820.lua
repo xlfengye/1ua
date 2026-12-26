@@ -3,7 +3,7 @@ addappid(4231820, 1, "da364a76b1067c096373223db4e1df6013f949a3bd4f322fe77dc678fe
 
 -- Main Depots
 addappid(4231821, 1, "b818e4c603d272e5c06a132f10ba31757a7f71a980a51625329d35ce620fb0e4") -- (windows)
-setManifestid(4231821, "8796979530797619124", 6284848119)
+setManifestid(4231821, "3474916008674040152")
 
 -- DLC's (no depot keys required)
 addappid(4708530) -- Castlevania: Belmont's Curse Alucard Style Costume
