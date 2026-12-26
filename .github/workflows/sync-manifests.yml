@@ -14,9 +14,17 @@ on:
         type: boolean
         default: true
       limit:
-        description: "本次最多处理分支数"
+        description: "本次最多处理分支数（普通模式）"
         required: false
         default: "100"
+      full_sweep:
+        description: "全量模式：快速处理所有分支（使用 git 镜像，跳过排除列表）"
+        type: boolean
+        default: false
+      workers:
+        description: "全量模式并发数（默认 16）"
+        required: false
+        default: "16"
 
 permissions:
   contents: write
@@ -28,7 +36,7 @@ concurrency:
 jobs:
   sync:
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 350
     steps:
       - name: Checkout main
         uses: actions/checkout@v4
@@ -42,10 +50,27 @@ jobs:
           python-version: "3.12"
 
       - name: Install dependencies
-        run: python -m pip install --disable-pip-version-check requests steam protobuf
+        run: python -m pip install --disable-pip-version-check requests steam protobuf vdf
+
+      - name: Prepare git mirror (full sweep)
+        if: ${{ inputs.full_sweep }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cat > /tmp/git-askpass.sh <<'EOF'
+          #!/bin/sh
+          case "$1" in
+            *Username*) echo "x-access-token" ;;
+            *) echo "$GITHUB_TOKEN" ;;
+          esac
+          EOF
+          chmod +x /tmp/git-askpass.sh
+          export GIT_ASKPASS=/tmp/git-askpass.sh
+          export GIT_TERMINAL_PROMPT=0
+          git clone --bare --filter=blob:none --no-tags --quiet "https://github.com/${GITHUB_REPOSITORY}.git" .mirror.git
 
       - name: Restore scan cursor
-        if: ${{ github.event_name == 'schedule' || inputs.appids == '' }}
+        if: ${{ !inputs.full_sweep && (github.event_name == 'schedule' || inputs.appids == '') }}
         uses: actions/cache/restore@v4
         with:
           path: .cursor
@@ -60,12 +85,21 @@ jobs:
           APPIDS: ${{ inputs.appids }}
           PRUNE: ${{ inputs.prune }}
           LIMIT: ${{ inputs.limit }}
+          FULL_SWEEP: ${{ inputs.full_sweep }}
+          WORKERS: ${{ inputs.workers }}
+          PUSH_BATCH: "30"
+          GIT_ASKPASS: /tmp/git-askpass.sh
+          GIT_TERMINAL_PROMPT: "0"
         run: |
           mkdir -p .cursor
+          if [ "$FULL_SWEEP" = "true" ]; then
+            export GIT_MIRROR_DIR=.mirror.git
+            export LIMIT=0
+          fi
           python sync_1ua_manifests.py
 
       - name: Save scan cursor
-        if: ${{ always() && (github.event_name == 'schedule' || inputs.appids == '') }}
+        if: ${{ always() && !inputs.full_sweep && (github.event_name == 'schedule' || inputs.appids == '') }}
         uses: actions/cache/save@v4
         with:
           path: .cursor
