@@ -5,6 +5,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   classify:
@@ -28,6 +29,7 @@ jobs:
           SHARD_INDEX: ${{ matrix.shard }}
           SHARD_TOTAL: "4"
           WORKERS: "64"
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           python - <<'PY'
           import os, re, json, time, subprocess, threading
@@ -222,10 +224,32 @@ jobs:
               branches.sort(key=int)
               return branches
 
+          def load_skip():
+              import io, zipfile
+              headers = {"Authorization": f"Bearer {os.environ['GH_TOKEN']}", "Accept": "application/vnd.github+json", "User-Agent": "classify"}
+              r = requests.get(f"https://api.github.com/repos/{REPO}/actions/runs/51879633486/logs", headers=headers, timeout=120)
+              r.raise_for_status()
+              skip = set()
+              z = zipfile.ZipFile(io.BytesIO(r.content))
+              for name in z.namelist():
+                  if not name.endswith(".txt"):
+                      continue
+                  data = z.read(name).decode("utf-8", "ignore")
+                  for m in re.finditer(r"\] (\d+): (?:updated|failed) ", data):
+                      skip.add(m.group(1))
+              j = requests.get(f"https://raw.githubusercontent.com/{REPO}/main/game_lists_cache.json", timeout=30, verify=False)
+              j.raise_for_status()
+              for v in j.json().get("data", {}).values():
+                  if isinstance(v, list):
+                      skip.update(str(x) for x in v if str(x).isdigit())
+              return skip
+
           def main():
               branches = discover()
-              mine = [b for i, b in enumerate(branches) if i % SHARD_TOTAL == SHARD_INDEX]
-              log(f"shard={SHARD_INDEX}/{SHARD_TOTAL} all_numeric={len(branches)} mine={len(mine)} workers={WORKERS}")
+              skip = load_skip()
+              targets = [b for b in branches if b in skip]
+              mine = [b for i, b in enumerate(targets) if i % SHARD_TOTAL == SHARD_INDEX]
+              log(f"shard={SHARD_INDEX}/{SHARD_TOTAL} all_numeric={len(branches)} skip={len(skip)} targets={len(targets)} mine={len(mine)} workers={WORKERS}")
               counts = {}
               done = 0
               def work(branch):
@@ -238,9 +262,7 @@ jobs:
                       branch, cat, detail = fut.result()
                       counts[cat] = counts.get(cat, 0) + 1
                       done += 1
-                      if cat != "ok":
-                          log(f"RES\t{branch}\t{cat}\t{detail[:160]}")
-                      if done % 2000 == 0:
+                      if done % 500 == 0:
                           log(f"PROGRESS {SHARD_INDEX} {done}/{len(mine)} {json.dumps(counts, ensure_ascii=False)}")
               log(f"SUMMARY_SHARD {SHARD_INDEX} total={len(mine)} counts={json.dumps(counts, ensure_ascii=False)}")
 
