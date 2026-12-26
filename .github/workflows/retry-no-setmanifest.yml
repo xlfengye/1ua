@@ -1,0 +1,959 @@
+name: Retry failed no-setmanifest branches
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "dry_run true/false"
+        required: false
+        default: "false"
+
+permissions:
+  contents: write
+
+jobs:
+  fix:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install deps
+        run: python -m pip install --disable-pip-version-check requests steam protobuf vdf
+
+      - name: Prepare git askpass
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cat > /tmp/git-askpass.sh <<'EOF'
+          #!/bin/sh
+          case "$1" in
+            *Username*) echo "x-access-token" ;;
+            *) echo "$GITHUB_TOKEN" ;;
+          esac
+          EOF
+          chmod +x /tmp/git-askpass.sh
+
+      - name: Prepare git mirror
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GIT_ASKPASS: /tmp/git-askpass.sh
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          git clone --bare --filter=blob:none --no-tags --quiet "https://github.com/${GITHUB_REPOSITORY}.git" .mirror.git
+
+      - name: Retry branches (shard ${{ matrix.shard }})
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GIT_MIRROR_DIR: .mirror.git
+          SHARD_INDEX: ${{ matrix.shard }}
+          SHARD_TOTAL: "8"
+          WORKERS: "8"
+          PUSH_BATCH: "40"
+          DRY_RUN: ${{ inputs.dry_run }}
+          PRUNE: "true"
+          GIT_ASKPASS: /tmp/git-askpass.sh
+          GIT_TERMINAL_PROMPT: "0"
+          RETRY_IDS: |
+            230310
+            251770
+            271290
+            291410
+            493760
+            511670
+            578180
+            600590
+            631530
+            675680
+            681650
+            693440
+            769440
+            779770
+            813280
+            838980
+            848280
+            869780
+            875250
+            1418330
+            1504270
+            1591860
+            1799210
+            1805360
+            1929910
+            2201710
+            2497200
+            242800
+            246700
+            321110
+            354750
+            360950
+            373110
+            392040
+            414290
+            485580
+            492130
+            506670
+            530350
+            526180
+            575740
+            581430
+            610390
+            698930
+            696730
+            755770
+            799100
+            853380
+            981800
+            1036690
+            1117210
+            1274450
+            1513760
+            1611270
+            1638410
+            2201930
+            2569400
+            2700330
+            275610
+            267130
+            365190
+            370100
+            435600
+            458890
+            475100
+            546450
+            599090
+            656710
+            681910
+            816120
+            1026060
+            1173630
+            1240830
+            1245300
+            1254420
+            1522010
+            1555880
+            1701640
+            1727190
+            1775400
+            2196370
+            2549560
+            352460
+            461720
+            475220
+            494320
+            526350
+            568650
+            581620
+            586530
+            599100
+            617330
+            666160
+            709280
+            762620
+            788090
+            785680
+            807820
+            836870
+            860570
+            878050
+            1098990
+            1173690
+            1585580
+            1662780
+            1820240
+            1862270
+            2140760
+            37100
+            257560
+            287340
+            302250
+            332780
+            385880
+            404020
+            492340
+            538660
+            543420
+            581670
+            601070
+            603290
+            573340
+            699460
+            702090
+            749570
+            781940
+            807860
+            856430
+            929690
+            933580
+            939180
+            1001620
+            1077440
+            1094100
+            1096910
+            1173710
+            1376220
+            1537390
+            1578980
+            1750150
+            1951070
+            2258570
+            2560150
+            257630
+            261140
+            367600
+            421960
+            457590
+            465710
+            470600
+            476360
+            507360
+            581700
+            595340
+            656790
+            704210
+            775810
+            807880
+            945700
+            951090
+            973450
+            1045800
+            1108750
+            1140010
+            1202950
+            1289890
+            1355760
+            1466980
+            1582170
+            1627630
+            2010980
+            2379270
+            363480
+            388870
+            406800
+            428790
+            461910
+            485740
+            496500
+            503430
+            512200
+            513650
+            545280
+            543790
+            581710
+            601340
+            715220
+            760400
+            807910
+            818080
+            998490
+            1015620
+            1090890
+            1137470
+            1184330
+            1398030
+            1611740
+            1754050
+            1943540
+            2011520
+            243140
+            247730
+            341980
+            345920
+            378020
+            412150
+            462030
+            468000
+            674530
+            788260
+            780350
+            919560
+            912760
+            1102990
+            1395060
+            1426730
+            1543120
+            1572400
+            1783530
+            1831630
+            1917410
+            1951960
+            1994370
+            2057610
+            334750
+            353130
+            382240
+            392870
+            394450
+            398830
+            437890
+            446030
+            471910
+            521930
+            539350
+            619520
+            807930
+            925610
+            951140
+            1218810
+            1267790
+            1433330
+            1617640
+            1636400
+            1718320
+            1742180
+            2080660
+            2452700
+            223540
+            247770
+            293520
+            429180
+            545360
+            593210
+            636470
+            686230
+            740790
+            807940
+            811860
+            868860
+            895570
+            939930
+            989340
+            1246880
+            1467990
+            1892680
+            1901380
+            2076350
+            2071200
+            2142100
+            3122300
+            264480
+            303410
+            366160
+            380880
+            443680
+            457930
+            608390
+            773920
+            807950
+            893140
+            951180
+            982880
+            1047040
+            1201660
+            1370670
+            1527170
+            1723940
+            1827420
+            1864070
+            2111860
+            2396970
+            2595550
+            2651230
+            218980
+            255760
+            340820
+            415490
+            436410
+            486340
+            495120
+            555430
+            567170
+            601650
+            713050
+            716020
+            731620
+            778910
+            807960
+            826580
+            858900
+            876910
+            885600
+            913520
+            920550
+            931630
+            982890
+            1044200
+            1054170
+            1070260
+            1144040
+            1680280
+            1718600
+            2020640
+            259910
+            399580
+            443940
+            456570
+            476930
+            512450
+            537360
+            542430
+            539700
+            550900
+            562690
+            582280
+            608830
+            652130
+            698310
+            763770
+            768350
+            783190
+            792640
+            823730
+            829540
+            885620
+            920700
+            982900
+            1011230
+            964970
+            1242850
+            1247860
+            1280340
+            1362450
+            1558320
+            1768570
+            1834860
+            1874660
+            2090230
+            2227400
+            286440
+            292440
+            314700
+            331810
+            366360
+            349720
+            393000
+            456590
+            501830
+            527480
+            534500
+            571910
+            569490
+            611780
+            636700
+            654830
+            759090
+            786750
+            820770
+            844290
+            862120
+            870610
+            878570
+            1067800
+            1072660
+            1088670
+            1103950
+            1271140
+            1531380
+            1671450
+            2639390
+            245760
+            258030
+            274920
+            391300
+            415660
+            449830
+            448250
+            473580
+            527540
+            555700
+            657510
+            717450
+            741270
+            833290
+            874380
+            1322990
+            1330601
+            1340920
+            1396260
+            1516090
+            1906110
+            1945260
+            1963120
+            2129200
+            3216100
+            463000
+            473640
+            486820
+            493280
+            512580
+            558810
+            594640
+            591080
+            616090
+            670480
+            761310
+            847880
+            935260
+            1075950
+            1385510
+            1936030
+            2063500
+            2108040
+            2538110
+            277930
+            338180
+            364260
+            464760
+            473740
+            511340
+            551690
+            585790
+            645760
+            679260
+            681170
+            698710
+            761330
+            862210
+            1054790
+            1155260
+            1531730
+            1601710
+            1700180
+            1829060
+            1861780
+            1879280
+            1928910
+            2129900
+            2319030
+            2508360
+            283620
+            357770
+            360750
+            362300
+            369580
+            491250
+            555940
+            569760
+            628860
+            635000
+            644100
+            655120
+            724570
+            772540
+            851080
+            853110
+            881170
+            898140
+            905940
+            935440
+            970390
+            981410
+            1104640
+            1125760
+            1155270
+            1175460
+            1344410
+            1350240
+            1443510
+            1531750
+            1689720
+            2508880
+            266910
+            360850
+            341490
+            366890
+            454910
+            497350
+            549810
+            566220
+            589260
+            600450
+            595039
+            700660
+            720010
+            732110
+            737810
+            735030
+            750660
+            793700
+            813000
+            848010
+            894450
+            918870
+            962470
+            1062410
+            1199550
+            1220370
+            1194260
+            1311730
+            1456350
+            1598920
+            1739750
+            1734550
+            1931760
+            2078030
+            2710780
+            42650
+            248670
+            263840
+            281690
+            307400
+            421600
+            434010
+            467120
+            493730
+            547410
+            552370
+            563510
+            602940
+            612290
+            619020
+            622820
+            703810
+            711640
+            770440
+            784940
+            817490
+            833890
+            853230
+            848260
+            891650
+            900990
+            962940
+            1116880
+            1196460
+            1220840
+            1555560
+            1734670
+            2392640
+            3317910
+            1964210
+        run: |
+          python - <<'PY'
+          import os
+          import re
+          import sys
+          import json
+          import time
+          import threading
+          import requests
+          from concurrent.futures import ThreadPoolExecutor, as_completed
+          import sync_1ua_manifests as s1
+
+          REPO = os.environ.get("GITHUB_REPOSITORY", "xlfengye/1ua")
+          TOKEN = os.environ.get("GITHUB_TOKEN", "")
+          MIRROR = os.environ.get("GIT_MIRROR_DIR", "")
+          WORKERS = int(os.environ.get("WORKERS", "8") or "8")
+          PUSH_BATCH = int(os.environ.get("PUSH_BATCH", "40") or "40")
+          SHARD_INDEX = int(os.environ.get("SHARD_INDEX", "0") or "0")
+          SHARD_TOTAL = int(os.environ.get("SHARD_TOTAL", "1") or "1")
+          DRY_RUN = str(os.environ.get("DRY_RUN", "false")).strip().lower() in ("1", "true", "yes")
+          PRUNE = str(os.environ.get("PRUNE", "true")).strip().lower() not in ("0", "false", "no")
+          appids = [line.strip() for line in os.environ.get("RETRY_IDS", "").splitlines() if line.strip().isdigit()]
+          seen = set()
+          appids = [a for a in appids if not (a in seen or seen.add(a))]
+          appids = [b for i, b in enumerate(appids) if i % SHARD_TOTAL == SHARD_INDEX]
+          if not TOKEN:
+              print("[FATAL] missing GITHUB_TOKEN"); sys.exit(2)
+          if not MIRROR or not os.path.exists(MIRROR):
+              print(f"[FATAL] mirror missing: {MIRROR}"); sys.exit(2)
+          gh = s1.GitHubClient(REPO, TOKEN)
+          main_keys = s1.load_depot_keys_from_main(gh)
+          print(f"RETRY shard={SHARD_INDEX}/{SHARD_TOTAL} branches={len(appids)} dry_run={DRY_RUN}")
+
+          api_lock = threading.Lock()
+          api_cache = {}
+
+          def get_owner_depots(appid):
+              key = str(appid)
+              with api_lock:
+                  if key in api_cache:
+                      return api_cache[key]
+              try:
+                  depots = s1.fetch_api_depot_metadata(key) or {}
+              except Exception:
+                  depots = {}
+              with api_lock:
+                  api_cache[key] = depots
+              return depots
+
+          def fast_api_depots(appid):
+              sources = [
+                  ("SteamCMD", f"https://api.steamcmd.net/v1/info/{appid}", lambda d: d.get("data", {}).get(str(appid), {}).get("depots", {}), {}),
+                  ("9178666", f"https://api.9178666.xyz/cmd/{appid}", lambda d: d.get("data", {}).get(str(appid), {}).get("depots", {}), {"X-Client-Auth": "CaiGames-pvzcxw", "Accept": "application/json"}),
+              ]
+              for name, url, extractor, extra_headers in sources:
+                  try:
+                      headers = {"User-Agent": s1.USER_AGENT}
+                      headers.update(extra_headers)
+                      resp = requests.get(url, headers=headers, timeout=6, verify=False)
+                      if resp.status_code != 200:
+                          continue
+                      depots = extractor(resp.json())
+                      if isinstance(depots, dict) and depots:
+                          return depots
+                  except Exception:
+                      continue
+              return {}
+
+          def latest_from_depots(depots):
+              latest = {}
+              if not isinstance(depots, dict):
+                  return latest
+              for depot_id, info in depots.items():
+                  depot = str(depot_id)
+                  if not depot.isdigit() or not isinstance(info, dict):
+                      continue
+                  gid = s1._gid_from_depot_info(info)
+                  if gid:
+                      latest[depot] = str(gid)
+                      continue
+                  from_app = info.get("depotfromapp")
+                  if from_app:
+                      owner = get_owner_depots(str(from_app))
+                      oinfo = owner.get(depot) if isinstance(owner, dict) else None
+                      gid = s1._gid_from_depot_info(oinfo) if isinstance(oinfo, dict) else None
+                      if gid:
+                          latest[depot] = str(gid)
+              return latest
+
+          def read_text(branch, filename):
+              for attempt in range(3):
+                  try:
+                      resp = gh.raw_get(branch, filename)
+                      if resp.status_code == 200:
+                          return resp.text
+                  except Exception:
+                      pass
+                  time.sleep(1 + attempt)
+              try:
+                  resp = requests.get(f"https://cdn.jsdelivr.net/gh/{REPO}@{branch}/{filename}", timeout=25, verify=False)
+                  if resp.status_code == 200:
+                      return resp.text
+              except Exception:
+                  pass
+              return None
+
+          manifest_cache = {}
+          manifest_cache_bytes = 0
+          cache_lock = threading.Lock()
+          CACHE_LIMIT = 300 * 1024 * 1024
+          CACHE_ENTRY_MAX = 8 * 1024 * 1024
+
+          def download_manifest_any(depot, gid, keys):
+              global manifest_cache_bytes
+              ckey = (str(depot), str(gid))
+              with cache_lock:
+                  cached = manifest_cache.get(ckey)
+              if cached is not None:
+                  return cached, "cache"
+              data, src = b"", ""
+              for attempt in range(2):
+                  data, src = s1.download_manifest(depot, gid, keys)
+                  if data:
+                      break
+                  if attempt == 0:
+                      time.sleep(2)
+              if not data:
+                  session = s1.create_steam_session()
+                  try:
+                      for source_name, code in s1.iter_manifest_codes(gid, depot):
+                          for template in s1.CONTENT_SERVER_TEMPLATES:
+                              url = template.format(depot_id=depot, gid=gid, code=code)
+                              try:
+                                  resp = session.get(url, timeout=40)
+                                  if resp.status_code == 200 and len(resp.content) > 10:
+                                      s1.DepotManifest(resp.content)
+                                      data = resp.content
+                                      src = "raw-cdn"
+                                      break
+                              except Exception:
+                                  continue
+                          if data:
+                              break
+                  finally:
+                      session.close()
+              if data and len(data) <= CACHE_ENTRY_MAX:
+                  with cache_lock:
+                      if ckey not in manifest_cache and manifest_cache_bytes + len(data) <= CACHE_LIMIT:
+                          manifest_cache[ckey] = data
+                          manifest_cache_bytes += len(data)
+              return data, src
+
+          def parse_lua_for(content):
+              parsed = s1.parse_lua(content)
+              add_depots = set()
+              for line in content.split("\n"):
+                  typ, depot = s1._lua_command(line)
+                  if typ == "add" and depot:
+                      add_depots.add(depot)
+              return parsed, add_depots
+
+          def rebuild_lua(content, latest, add_depots):
+              parsed, _ = parse_lua_for(content)
+              existing = parsed["manifests"]
+              target = {}
+              for depot, gid in existing.items():
+                  if str(depot).isdigit() and str(gid).isdigit() and set(str(gid)) != {"0"}:
+                      target[str(depot)] = str(gid)
+              for depot, gid in latest.items():
+                  if depot in add_depots or depot in existing:
+                      if str(depot).isdigit() and str(gid).isdigit() and set(str(gid)) != {"0"}:
+                          target[str(depot)] = str(gid)
+              output = []
+              emitted = set()
+              for line in content.split("\n"):
+                  typ, depot = s1._lua_command(line)
+                  if typ == "set":
+                      continue
+                  output.append(line)
+                  if typ == "add" and depot in target and depot not in emitted:
+                      indent = line[: len(line) - len(line.lstrip())]
+                      output.append(f'{indent}setManifestid({depot}, "{target[depot]}")')
+                      emitted.add(depot)
+              for depot in sorted(existing, key=lambda x: int(x) if x.isdigit() else 0):
+                  if depot not in emitted and depot in target:
+                      output.append(f'setManifestid({depot}, "{target[depot]}")')
+                      emitted.add(depot)
+              new_content = "\n".join(output)
+              new_map = s1.parse_lua(new_content)["manifests"]
+              changes = []
+              added_lines = []
+              for depot in sorted(set(existing) | set(new_map), key=lambda x: int(x) if x.isdigit() else 0):
+                  old_gid = existing.get(depot)
+                  new_gid = new_map.get(depot)
+                  if old_gid != new_gid:
+                      changes.append((depot, old_gid, new_gid))
+                      if old_gid is None:
+                          added_lines.append((depot, new_gid))
+              return new_content, new_map, changes, added_lines
+
+          def build_latest(branch, content, add_depots):
+              api_depots = fast_api_depots(branch)
+              latest = latest_from_depots(api_depots)
+              source = "api"
+              if not any(d in latest for d in add_depots):
+                  raw_json = read_text(branch, f"{branch}.json")
+                  latest_json = {}
+                  if raw_json:
+                      try:
+                          j = json.loads(raw_json)
+                          depots = j.get("depot") or j.get("depots") or {}
+                          latest_json = latest_from_depots(depots)
+                      except Exception:
+                          latest_json = {}
+                  if any(d in latest_json for d in add_depots):
+                      latest = dict(latest_json)
+                      source = "json"
+              return latest, source
+
+          stats = {"total": len(appids), "updated": 0, "unchanged": 0, "skipped": 0, "failed": 0, "lua_updated": 0, "lua_lines_added": 0, "manifests_downloaded": 0, "manifests_deleted": 0, "push_failed": 0, "json_fallback": 0}
+          results = []
+          pending_push = []
+
+          def push_pending():
+              global pending_push
+              if not pending_push or DRY_RUN:
+                  return
+              batch = pending_push[:]
+              pending_push = []
+              print(f"[push] {len(batch)} branches")
+              errs = s1.git_push_branches(MIRROR, batch)
+              if errs:
+                  time.sleep(2)
+                  retry_list = [b for b, _ in errs]
+                  errs2 = s1.git_push_branches(MIRROR, retry_list)
+                  still = {b: e for b, e in errs2}
+                  errs = [(b, still.get(b, e)) for b, e in errs]
+              if errs:
+                  stats["push_failed"] += len(errs)
+
+          def process(branch):
+              current_lua = read_text(branch, f"{branch}.lua")
+              if current_lua is None:
+                  return {"branch": branch, "status": "failed", "error": "lua read failed", "lua_changes": [], "lua_updated": False, "lua_lines_added": 0, "manifests_added": 0, "deleted": []}
+              try:
+                  parsed, add_depots = parse_lua_for(current_lua)
+                  latest, lsource = build_latest(branch, current_lua, add_depots)
+                  if not latest or not any(d in latest for d in add_depots):
+                      return {"branch": branch, "status": "skipped", "error": "no latest gid for declared depots", "lua_changes": [], "lua_updated": False, "lua_lines_added": 0, "manifests_added": 0, "deleted": [], "source": lsource}
+                  new_lua, new_map, changes, added_lines = rebuild_lua(current_lua, latest, add_depots)
+                  if not new_map:
+                      return {"branch": branch, "status": "skipped", "error": "no matching declared depots", "lua_changes": [], "lua_updated": False, "lua_lines_added": 0, "manifests_added": 0, "deleted": [], "source": lsource}
+                  existing_files = s1.git_list_manifest_files(MIRROR, branch)
+                  expected = {f"{d}_{g}.manifest" for d, g in new_map.items() if str(d).isdigit() and str(g).isdigit() and set(str(g)) != {"0"}}
+                  missing = sorted(expected - existing_files)
+                  stale = sorted(existing_files - expected) if PRUNE else []
+                  keys = dict(main_keys)
+                  keys.update(parsed.get("keys", {}))
+                  additions = {}
+                  lua_changed = new_lua != current_lua
+                  if lua_changed:
+                      additions[f"{branch}.lua"] = new_lua.encode("utf-8")
+                  for fname in missing:
+                      try:
+                          depot, gid = fname[:-len(".manifest")].split("_", 1)
+                      except Exception:
+                          continue
+                      data, src = download_manifest_any(depot, gid, keys)
+                      if not data:
+                          return {"branch": branch, "status": "failed", "error": f"manifest download failed {fname}: {src}", "lua_changes": changes, "lua_updated": lua_changed, "lua_lines_added": len(added_lines), "manifests_added": 0, "deleted": [], "source": lsource}
+                      additions[fname] = data
+                  n_man_add = len([k for k in additions if k.endswith(".manifest")])
+                  if additions or stale:
+                      if not DRY_RUN:
+                          s1.git_commit_branch(MIRROR, branch, additions, stale, f"Fix no-setmanifest branch {branch}: add setManifestid and align manifests")
+                      return {"branch": branch, "status": "updated", "lua_changes": changes, "lua_updated": lua_changed, "lua_lines_added": len(added_lines), "manifests_added": n_man_add, "deleted": stale, "source": lsource}
+                  return {"branch": branch, "status": "unchanged", "lua_changes": changes, "lua_updated": False, "lua_lines_added": 0, "manifests_added": 0, "deleted": [], "source": lsource}
+              except Exception as exc:
+                  return {"branch": branch, "status": "failed", "error": f"{type(exc).__name__}: {exc}", "lua_changes": [], "lua_updated": False, "lua_lines_added": 0, "manifests_added": 0, "deleted": []}
+
+          with ThreadPoolExecutor(max_workers=WORKERS) as pool:
+              futs = {pool.submit(process, b): b for b in appids}
+              done = 0
+              for fut in as_completed(futs):
+                  b = futs[fut]
+                  try:
+                      res = fut.result()
+                  except Exception as exc:
+                      res = {"branch": b, "status": "failed", "error": f"{type(exc).__name__}: {exc}", "lua_changes": [], "lua_updated": False, "lua_lines_added": 0, "manifests_added": 0, "deleted": []}
+                  done += 1
+                  results.append(res)
+                  if res.get("source") == "json":
+                      stats["json_fallback"] += 1
+                  if res["status"] == "failed":
+                      stats["failed"] += 1
+                      print(f"[{done}/{len(appids)}] {b}: FAILED {res.get('error', '')[:400]}")
+                  elif res["status"] == "updated":
+                      stats["updated"] += 1
+                      if res.get("lua_updated"):
+                          stats["lua_updated"] += 1
+                          stats["lua_lines_added"] += res.get("lua_lines_added", 0)
+                      stats["manifests_downloaded"] += res.get("manifests_added", 0)
+                      stats["manifests_deleted"] += len(res.get("deleted", []))
+                      pending_push.append(b)
+                      print(f"[{done}/{len(appids)}] {b}: UPDATED src={res.get('source')} lua={res.get('lua_updated')} lua_changes={res.get('lua_changes')[:4]} added_manifests={res.get('manifests_added')} deleted={len(res.get('deleted', []))}")
+                      if len(pending_push) >= PUSH_BATCH:
+                          push_pending()
+                  elif res["status"] == "skipped":
+                      stats["skipped"] += 1
+                      print(f"[{done}/{len(appids)}] {b}: SKIPPED {res.get('error', '')}")
+                  else:
+                      stats["unchanged"] += 1
+          push_pending()
+          failures = [r for r in results if r["status"] == "failed"]
+          summary = f"FINAL shard={SHARD_INDEX}/{SHARD_TOTAL} " + " ".join(f"{k}={v}" for k, v in stats.items())
+          print(summary)
+          if failures:
+              print("FAILED_LIST_START")
+              for r in failures:
+                  print(f"{r['branch']}\t{r.get('error', '')[:500]}")
+              print("FAILED_LIST_END")
+          step_summary = os.environ.get("GITHUB_STEP_SUMMARY", "")
+          if step_summary:
+              with open(step_summary, "a", encoding="utf-8") as f:
+                  f.write(f"## Retry no-setmanifest shard {SHARD_INDEX}/{SHARD_TOTAL}\n\n- `{summary}`\n")
+          sys.exit(1 if (stats["failed"] or stats["push_failed"]) else 0)
+          PY
