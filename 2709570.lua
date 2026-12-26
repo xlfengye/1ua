@@ -3,7 +3,7 @@ addappid(2709570, 1, "a65a2b8c30c13032c589a0b486771edbef0b42afd4932da912a0185852
 
 -- Main Depots
 addappid(2709571, 1, "7fa16318d187d201cd5762fec6ac1022fb99b54b7ecb11f228286d5ee2a9790e")
-setManifestid(2709571, "4795739442553539581", 12103807685)
+setManifestid(2709571, "4326675179015634911")
 
 -- DLC's (no depot keys required)
 addappid(3146530) -- Supermarket Together - The Cool Pack
