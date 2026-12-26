@@ -256,33 +256,32 @@ jobs:
               branches = discover_branches()
               skip = load_skip()
               remaining = [b for b in branches if b not in skip]
-              cats = load_run1_non_ok()
-              log(f"branches={len(branches)} skip={len(skip)} remaining={len(remaining)} non_ok_all={len(cats)}")
+              log(f"branches={len(branches)} skip={len(skip)} remaining={len(remaining)}")
 
-              retry_ids = [b for b in remaining if cats.get(b) == "read_error"]
-              log(f"retrying read_error={len(retry_ids)}")
               def work(b):
-                  cat, _ = classify(b)
+                  cat = "read_error"
+                  for attempt in range(3):
+                      cat, _ = classify(b)
+                      if cat != "read_error":
+                          return b, cat
+                      time.sleep(0.8 * (attempt + 1))
                   return b, cat
-              with ThreadPoolExecutor(max_workers=32) as pool:
-                  futs = [pool.submit(work, b) for b in retry_ids]
+
+              cats = {}
+              done = 0
+              with ThreadPoolExecutor(max_workers=80) as pool:
+                  futs = [pool.submit(work, b) for b in remaining]
                   for fut in as_completed(futs):
                       b, cat = fut.result()
                       cats[b] = cat
+                      done += 1
+                      if done % 5000 == 0:
+                          log(f"progress {done}/{len(remaining)}")
 
               groups = {}
               for b in remaining:
-                  cat = cats.get(b, "ok")
+                  cat = cats.get(b, "read_error")
                   groups.setdefault(cat, []).append(b)
-
-              expected = {
-                  "ok": 38693,
-                  "no_setmanifestid": 14715,
-                  "only_shared": 1179,
-                  "ok_json_missing": 285,
-                  "no_lua": 4,
-                  "read_error": 7,
-              }
               for k in sorted(groups):
                   log(f"count {k}={len(groups[k])}")
 
@@ -306,11 +305,6 @@ jobs:
               with open(os.path.join(outdir, "汇总.txt"), "w", encoding="utf-8", newline="\n") as f:
                   for k in sorted(groups):
                       f.write(f"{k}\t{len(groups[k])}\n")
-              unmapped = set(groups) - set(expected)
-              if unmapped:
-                  log(f"unexpected categories: {sorted(unmapped)}")
-              if len(remaining) != sum(expected.values()):
-                  log(f"WARN remaining={len(remaining)} expected_sum={sum(expected.values())}")
 
           if __name__ == "__main__":
               main()
