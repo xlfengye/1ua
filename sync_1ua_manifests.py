@@ -654,11 +654,17 @@ def create_steam_session() -> requests.Session:
     return session
 
 
-def fetch_manifest_code(gid: str, depot_id: str | None = None) -> str | None:
+def iter_manifest_codes(gid: str, depot_id: str | None = None):
+    """依次产出每个可用取码源的 (源名, code)。
+
+    某个源返回了数字 code 但被 Steam CDN 判 401 时，只跳过这个 code、继续尝试
+    下一个取码源；不要因为一次 401 就把整个源全局冷却，避免误伤其他 gid。
+    """
     now = time.monotonic()
     with _CODE_SOURCE_LOCK:
         for name in [n for n, until in _CODE_SOURCE_DEAD_UNTIL.items() if until <= now]:
             _CODE_SOURCE_DEAD_UNTIL.pop(name, None)
+    seen_codes: set[str] = set()
     for name, tpl, source_ua in MANIFEST_CODE_SOURCES:
         if name == "20770407" and not depot_id:
             continue
@@ -674,11 +680,19 @@ def fetch_manifest_code(gid: str, depot_id: str | None = None) -> str | None:
                 if code and code.isdigit():
                     with _CODE_SOURCE_LOCK:
                         _CODE_SOURCE_DEAD_UNTIL.pop(name, None)
-                    return code
+                    if code not in seen_codes:
+                        seen_codes.add(code)
+                        yield name, code
+                    continue
         except Exception:
             pass
         with _CODE_SOURCE_LOCK:
             _CODE_SOURCE_DEAD_UNTIL[name] = time.monotonic() + CODE_SOURCE_COOLDOWN
+
+
+def fetch_manifest_code(gid: str, depot_id: str | None = None) -> str | None:
+    for _, code in iter_manifest_codes(gid, depot_id):
+        return code
     return None
 
 
@@ -714,27 +728,35 @@ def process_manifest_content(content: bytes, depot_id: str, keys: dict[str, str]
 
 
 def download_cdn_manifest(depot_id: str, gid: str, keys: dict[str, str]) -> tuple[bytes | None, str]:
-    code = fetch_manifest_code(gid, depot_id)
-    if not code:
-        return None, "所有取码源都失败"
     session = create_steam_session()
-    last_err = ""
+    errors: list[str] = []
+    got_code = False
     try:
-        for template in CONTENT_SERVER_TEMPLATES:
-            url = template.format(depot_id=depot_id, gid=gid, code=code)
-            try:
-                resp = session.get(url, timeout=30)
-                if resp.status_code != 200:
-                    last_err = f"HTTP {resp.status_code}"
+        for source_name, code in iter_manifest_codes(gid, depot_id):
+            got_code = True
+            for template in CONTENT_SERVER_TEMPLATES:
+                url = template.format(depot_id=depot_id, gid=gid, code=code)
+                try:
+                    resp = session.get(url, timeout=30)
+                    if resp.status_code in (401, 403):
+                        errors.append(f"{source_name}: HTTP {resp.status_code}")
+                        # 该取码源返回的 code 被 CDN 拒绝，直接换下一个取码源。
+                        break
+                    if resp.status_code != 200:
+                        errors.append(f"{source_name}: HTTP {resp.status_code}")
+                        continue
+                    out, _ = process_manifest_content(resp.content, depot_id, keys)
+                    return out, "CDN"
+                except Exception as exc:
+                    errors.append(f"{source_name}: {exc}")
                     continue
-                out, _ = process_manifest_content(resp.content, depot_id, keys)
-                return out, "CDN"
-            except Exception as exc:
-                last_err = str(exc)
-                continue
     finally:
         session.close()
-    return None, f"CDN 下载失败: {last_err}"
+    if not got_code:
+        return None, "所有取码源都失败"
+    # 错误去重后保留最后几条，避免一条失败里拼接过多重复信息。
+    uniq_errors = list(dict.fromkeys(errors))
+    return None, f"CDN 下载失败: {'; '.join(uniq_errors[-6:])}"
 
 
 def download_manifesthub_manifest(depot_id: str, gid: str) -> tuple[bytes | None, str]:
