@@ -1,0 +1,72 @@
+name: Sync 1ua manifests
+
+on:
+  schedule:
+    - cron: "0 * * * *"
+  workflow_dispatch:
+    inputs:
+      appids:
+        description: "AppID 列表（逗号/空格分隔）；留空则按游标巡检"
+        required: false
+        default: ""
+      prune:
+        description: "删除未对齐的旧 manifest"
+        type: boolean
+        default: true
+      limit:
+        description: "本次最多处理分支数"
+        required: false
+        default: "100"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-1ua-manifests
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: python -m pip install --disable-pip-version-check requests steam protobuf
+
+      - name: Restore scan cursor
+        if: ${{ github.event_name == 'schedule' || inputs.appids == '' }}
+        uses: actions/cache/restore@v4
+        with:
+          path: .cursor
+          key: 1ua-manifest-cursor-${{ github.run_id }}
+          restore-keys: |
+            1ua-manifest-cursor-
+
+      - name: Sync manifests
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          APPIDS: ${{ inputs.appids }}
+          PRUNE: ${{ inputs.prune }}
+          LIMIT: ${{ inputs.limit }}
+        run: |
+          mkdir -p .cursor
+          python sync_1ua_manifests.py
+
+      - name: Save scan cursor
+        if: ${{ always() && (github.event_name == 'schedule' || inputs.appids == '') }}
+        uses: actions/cache/save@v4
+        with:
+          path: .cursor
+          key: 1ua-manifest-cursor-${{ github.run_id }}
